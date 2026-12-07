@@ -1,6 +1,6 @@
 """Flax Linen network architectures for all 4 Phase-1 baselines + .npz serialization."""
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 import flax.linen as nn
 from flax.traverse_util import flatten_dict, unflatten_dict
 import jax
@@ -74,6 +74,7 @@ class GaussianActorCritic(nn.Module):
         rng: jp.ndarray,
         stop_est_grad: bool = False,
         deterministic: bool = False,
+        vae_eps: Optional[jp.ndarray] = None,
     ) -> Dict[str, jp.ndarray]:
         critic = MLP((512, 256, 128), out_dim=1, out_scale=1.0, name="critic")
         value = critic(priv_obs).squeeze(-1)
@@ -99,7 +100,8 @@ class GaussianActorCritic(nn.Module):
                 -6.0,
                 2.0,
             )
-            eps = jax.random.normal(rng, z_mu.shape)
+            # Reuse stored vae_eps during PPO minibatch updates so ratio == 1.0 before grad step
+            eps = jax.random.normal(rng, z_mu.shape) if vae_eps is None else vae_eps
             z = z_mu if deterministic else (z_mu + jp.exp(0.5 * z_logvar) * eps)
 
             dec_in = jp.concatenate([v_hat, z], axis=-1)

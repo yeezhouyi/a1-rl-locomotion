@@ -3,7 +3,7 @@ import argparse
 import json
 import time
 from pathlib import Path
-from typing import NamedTuple, Tuple
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jp
@@ -40,6 +40,7 @@ class Transition(NamedTuple):
     done: jp.ndarray
     v_gt: jp.ndarray
     next_obs_gt: jp.ndarray
+    vae_eps: jp.ndarray  # Stored rollout noise so PPO ratio == 1.0 before gradient step
 
 
 def compute_gae(rewards, values, dones, last_val, gamma: float, gae_lambda: float):
@@ -146,7 +147,10 @@ def train_ppo_family(
                 h_n = _norm_hist(st.obs_hist, obs_stats)
                 p_n = normalize_obs(st.priv_obs, priv_stats)
 
-                out = model.apply(params, o_n, h_n, p_n, k_vae, stop_est_grad=stop_est_grad)
+                vae_eps = jax.random.normal(k_vae, (train_cfg.num_envs, train_cfg.latent_dim))
+                out = model.apply(
+                    params, o_n, h_n, p_n, k_vae, stop_est_grad=stop_est_grad, vae_eps=vae_eps
+                )
                 std = jp.exp(out["log_std"])
                 action = out["mean"] + std * jax.random.normal(k_act, out["mean"].shape)
                 log_prob = gaussian_log_prob(action, out["mean"], out["log_std"])
@@ -165,6 +169,7 @@ def train_ppo_family(
                     done=done,
                     v_gt=st.v_gt,
                     next_obs_gt=next_o_n,
+                    vae_eps=vae_eps,
                 )
                 return (next_st, r), (trans, next_st.obs, next_st.priv_obs, next_st.metrics)
 
@@ -183,6 +188,7 @@ def train_ppo_family(
                 normalize_obs(env_state.priv_obs, priv_stats),
                 k_boot,
                 stop_est_grad=stop_est_grad,
+                deterministic=True,
             )
             adv, returns = compute_gae(
                 traj.reward, traj.value, traj.done, last_out["value"],
@@ -198,11 +204,22 @@ def train_ppo_family(
             flat_ret = returns.reshape((batch_size,))
 
             def _loss_fn(p, mb_tr, mb_adv, mb_ret, k_mb):
+                # Reuse stored rollout vae_eps so PPO importance ratio is uncorrupted
                 out = model.apply(
-                    p, mb_tr.obs, mb_tr.obs_hist, mb_tr.priv_obs, k_mb, stop_est_grad=stop_est_grad
+                    p,
+                    mb_tr.obs,
+                    mb_tr.obs_hist,
+                    mb_tr.priv_obs,
+                    k_mb,
+                    stop_est_grad=stop_est_grad,
+                    vae_eps=mb_tr.vae_eps,
                 )
                 new_lp = gaussian_log_prob(mb_tr.action, out["mean"], out["log_std"])
-                ratio = jp.exp(new_lp - mb_tr.log_prob)
+                log_ratio = new_lp - mb_tr.log_prob
+                ratio = jp.exp(log_ratio)
+                approx_kl = jp.mean((ratio - 1.0) - log_ratio)
+                clip_frac = jp.mean((jp.abs(ratio - 1.0) > train_cfg.clip_eps).astype(jp.float32))
+
                 pg1 = ratio * mb_adv
                 pg2 = jp.clip(ratio, 1.0 - train_cfg.clip_eps, 1.0 + train_cfg.clip_eps) * mb_adv
                 pg_loss = -jp.mean(jp.minimum(pg1, pg2))
@@ -212,14 +229,14 @@ def train_ppo_family(
 
                 vel_loss = jp.float32(0.0)
                 rec_loss = jp.float32(0.0)
-                kl_loss = jp.float32(0.0)
+                vae_kl = jp.float32(0.0)
                 vel_mae = jp.float32(0.0)
 
                 if train_cfg.algo == "asym_est":
                     vel_loss = jp.mean(jp.sum(jp.square(out["v_hat"] - mb_tr.v_gt), axis=-1))
                     vel_mae = jp.mean(jp.abs(out["v_hat"] - mb_tr.v_gt))
                     rec_loss = jp.mean(jp.square(out["o_next_hat"] - mb_tr.next_obs_gt))
-                    kl_loss = -0.5 * jp.mean(
+                    vae_kl = -0.5 * jp.mean(
                         jp.sum(
                             1.0 + out["z_logvar"] - jp.square(out["z_mu"]) - jp.exp(out["z_logvar"]),
                             axis=-1,
@@ -229,17 +246,19 @@ def train_ppo_family(
                 est_loss = (
                     train_cfg.est_vel_coef * vel_loss
                     + train_cfg.est_rec_coef * rec_loss
-                    + train_cfg.est_kl_coef * kl_loss
+                    + train_cfg.est_kl_coef * vae_kl
                 )
                 total = pg_loss + train_cfg.vf_coef * vf_loss - train_cfg.ent_coef * ent + est_loss
                 aux_info = {
                     "pg_loss": pg_loss,
                     "vf_loss": vf_loss,
                     "entropy": ent,
+                    "approx_kl": approx_kl,
+                    "clip_frac": clip_frac,
                     "vel_loss": vel_loss,
                     "vel_mae": vel_mae,
                     "rec_loss": rec_loss,
-                    "kl_loss": kl_loss,
+                    "vae_kl": vae_kl,
                 }
                 return total, aux_info
 
@@ -272,6 +291,7 @@ def train_ppo_family(
             train_info["done_rate"] = jp.mean(traj.done)
             train_info["lin_vel_err"] = jp.mean(step_metrics["lin_vel_err"])
             train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
+            train_info["action_delta"] = jp.mean(step_metrics["action_delta"])
             train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
             return params, opt_state, env_state, obs_stats_new, priv_stats_new, rng, train_info
 
