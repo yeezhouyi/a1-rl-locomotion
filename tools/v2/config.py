@@ -104,8 +104,10 @@ class RewardWeights:
 
 @dataclass
 class EnvConfig:
-    sim_dt: float = 0.004
-    ctrl_dt: float = 0.02
+    sim_dt: float = 0.002          # 500 Hz physics (locked: matches C++17 500 Hz PD at zero Warp cost)
+    ctrl_dt: float = 0.02          # 50 Hz policy
+    solver_iterations: int = 12    # Verified via solver_probe.py against CPU MuJoCo iterations=100
+    terrain: str = "flat"
     episode_length: int = 1000
     history_len: int = 6
     obs_dim: int = 45
@@ -169,6 +171,7 @@ def export_policy_config_yaml(
     payload: Dict = {
         "schema_version": 2,
         "algo": train_cfg.algo,
+        "terrain": env_cfg.terrain,
         "obs_dim": env_cfg.obs_dim,
         "history_len": env_cfg.history_len,
         "history_flat_dim": env_cfg.obs_dim * env_cfg.history_len,
@@ -176,6 +179,7 @@ def export_policy_config_yaml(
         "latent_dim": train_cfg.latent_dim,
         "ctrl_dt": env_cfg.ctrl_dt,
         "sim_dt": env_cfg.sim_dt,
+        "solver_iterations": env_cfg.solver_iterations,
         "kp": env_cfg.kp,
         "kd": env_cfg.kd,
         "torque_limit": env_cfg.torque_limit,

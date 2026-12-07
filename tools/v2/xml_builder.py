@@ -5,20 +5,23 @@ Key V2 Sim2Sim alignment choices:
    with zero implicit joint damping, so MJX and Phase 3 C++17 MuJoCo run the
    exact same explicit PD law: tau = clip(Kp*(q_des - q) - Kd*dq, -33.5, 33.5).
 2. Sets margin="0" on ALL geoms (including <default>) for Warp MULTICCD stability.
-3. Adds IMU site, 4 foot sites, and 4 environment contact sensors (no geom2
-   filter so contacts work on both flat plane and Phase 2 box terrains).
+3. Supports exporting a standalone Sim2Sim XML + assets bundle for deploy_cpp.
 """
 from pathlib import Path
+import shutil
 from typing import Dict, Tuple
 import xml.etree.ElementTree as ET
 
 
 def build_a1_v2_xml(
     asset_root: Path,
-    sim_dt: float = 0.004,
+    sim_dt: float = 0.002,
     cone: str = "pyramidal",
     impratio: float = 1.0,
     terrain: str = "flat",
+    iterations: int = 12,
+    ls_iterations: int = 10,
+    meshdir: str = "",
 ) -> Tuple[str, Dict[str, bytes]]:
     """Return (xml_string, mesh_assets_dict) ready for mujoco.MjModel.from_xml_string."""
     asset_root = Path(asset_root)
@@ -28,14 +31,14 @@ def build_a1_v2_xml(
 
     root = ET.parse(xml_path).getroot()
     compiler = root.find("compiler")
-    compiler.set("meshdir", "")
-    compiler.set("texturedir", "")
+    compiler.set("meshdir", meshdir)
+    compiler.set("texturedir", meshdir)
 
     opt = root.find("option")
     opt.attrib.update(
         timestep=str(sim_dt),
-        iterations="4",
-        ls_iterations="5",
+        iterations=str(iterations),
+        ls_iterations=str(ls_iterations),
         integrator="Euler",
         cone=cone,
         impratio=str(impratio),
@@ -131,3 +134,31 @@ def build_a1_v2_xml(
     xml_str = ET.tostring(root, encoding="unicode")
     assets = {p.name: p.read_bytes() for p in (asset_root / "assets").iterdir() if p.is_file()}
     return xml_str, assets
+
+
+def write_sim2sim_xml_bundle(
+    asset_root: Path,
+    out_dir: Path,
+    sim_dt: float = 0.002,
+    terrain: str = "flat",
+    iterations: int = 100,
+) -> Path:
+    """Materialize a1_sim2sim.xml + mesh assets/ for deploy_cpp/src/main.cpp."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xml_str, _ = build_a1_v2_xml(
+        asset_root,
+        sim_dt=sim_dt,
+        terrain=terrain,
+        iterations=iterations,
+        ls_iterations=50,
+        meshdir="assets",
+    )
+    xml_out = out_dir / "a1_sim2sim.xml"
+    xml_out.write_text(xml_str, encoding="utf-8")
+
+    dst_assets = out_dir / "assets"
+    if dst_assets.exists():
+        shutil.rmtree(dst_assets)
+    shutil.copytree(Path(asset_root) / "assets", dst_assets)
+    return xml_out

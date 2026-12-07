@@ -65,17 +65,27 @@ def _norm_hist(obs_hist: jp.ndarray, obs_stats: RunningStats) -> jp.ndarray:
     return normed.reshape(*obs_hist.shape[:-2], -1)
 
 
+def _select_autoreset(fresh_states: EnvState, next_states: EnvState, done_mask: jp.ndarray, num_envs: int) -> EnvState:
+    """Safely select reset vs stepped leaves (guards 0-dim and empty userdata=(0,) leaves)."""
+    def _select(fresh, curr):
+        if fresh.ndim == 0 or fresh.shape[0] != num_envs:
+            return curr
+        shape = (num_envs,) + (1,) * (fresh.ndim - 1)
+        return jp.where(done_mask.reshape(shape) > 0.5, fresh, curr)
+
+    return jax.tree_util.tree_map(_select, fresh_states, next_states)
+
+
 def train_ppo_family(
     env_cfg: EnvConfig,
     train_cfg: TrainConfig,
     out_dir: Path,
     use_friction_dr: bool,
-    terrain: str = "flat",
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     export_policy_config_yaml(out_dir / "policy_config.yaml", env_cfg, train_cfg)
 
-    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs, terrain=terrain)
+    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs, terrain=env_cfg.terrain)
     rng = jax.random.PRNGKey(train_cfg.seed)
     rng, k_mod, k_rst, k_net = jax.random.split(rng, 4)
 
@@ -93,15 +103,7 @@ def train_ppo_family(
         next_obs_clean = next_states.obs_clean
         reset_keys = jax.random.split(reset_rng, train_cfg.num_envs)
         fresh_states = vmap_reset(reset_keys, mx_batched, frictions)
-        done_mask = next_states.done
-
-        def _select(fresh, curr):
-            if fresh.ndim == 0:
-                return curr
-            shape = (train_cfg.num_envs,) + (1,) * (fresh.ndim - 1)
-            return jp.where(done_mask.reshape(shape) > 0.5, fresh, curr)
-
-        final_states = jax.tree_util.tree_map(_select, fresh_states, next_states)
+        final_states = _select_autoreset(fresh_states, next_states, next_states.done, train_cfg.num_envs)
         return final_states, rewards, next_states.done, next_obs_clean
 
     model = GaussianActorCritic(
@@ -280,8 +282,10 @@ def train_ppo_family(
     stop_grad_cutoff = int(num_updates * train_cfg.est_stop_grad_frac)
 
     t0 = time.perf_counter()
+    t_steady = None
     progress_path = out_dir / "progress.jsonl"
-    print(f"[V2] algo={train_cfg.algo} terrain={terrain} envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} "
+    print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} envs={train_cfg.num_envs} "
+          f"sim_dt={env_cfg.sim_dt} iters={env_cfg.solver_iterations} "
           f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
@@ -289,14 +293,20 @@ def train_ppo_family(
         params, opt_state, env_state, obs_stats, priv_stats, rng, info = fn(
             params, opt_state, env_state, obs_stats, priv_stats, rng
         )
+        if u == 1:
+            jax.block_until_ready(info["mean_reward"])
+            t_steady = time.perf_counter()
         if u == 1 or u % train_cfg.log_interval_updates == 0 or u == num_updates:
-            elapsed = time.perf_counter() - t0
+            now = time.perf_counter()
+            elapsed = now - t0
             steps_done = u * steps_per_update
+            steady_sps = ((u - 1) * steps_per_update / max(now - t_steady, 1e-6)) if (u > 1 and t_steady) else 0.0
             row = {
                 "update": u,
                 "steps": int(steps_done),
                 "elapsed_s": round(elapsed, 2),
                 "sps": round(steps_done / max(elapsed, 1e-6), 1),
+                "steady_sps": round(steady_sps, 1),
                 "stop_est_grad": bool(train_cfg.algo == "asym_est" and u <= stop_grad_cutoff),
                 **{k: round(float(v), 5) for k, v in info.items()},
             }
@@ -338,7 +348,7 @@ def train_rma_student(
     )
     adapter = RMAStudentAdapter(latent_dim=train_cfg.latent_dim)
 
-    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs)
+    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs, terrain=env_cfg.terrain)
     rng = jax.random.PRNGKey(train_cfg.seed)
     rng, k_mod, k_rst, k_adp = jax.random.split(rng, 4)
 
@@ -381,12 +391,7 @@ def train_rma_student(
 
             next_s, _ = vmap_step(s, action, mx_batched)
             fresh = vmap_reset(jax.random.split(k_rst_s, train_cfg.num_envs), mx_batched, frictions)
-            done = next_s.done
-            next_s = jax.tree_util.tree_map(
-                lambda f, c: c if f.ndim == 0 else jp.where(done.reshape((train_cfg.num_envs,) + (1,) * (f.ndim - 1)) > 0.5, f, c),
-                fresh,
-                next_s,
-            )
+            next_s = _select_autoreset(fresh, next_s, next_s.done, train_cfg.num_envs)
             return (next_s, r_), (h_n, z_gt)
 
         r, k_r = jax.random.split(r)
@@ -433,7 +438,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=30_000_000)
-    ap.add_argument("--sim-dt", type=float, default=0.004)
+    ap.add_argument("--sim-dt", type=float, default=0.002)
+    ap.add_argument("--solver-iterations", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
@@ -441,7 +447,12 @@ def main():
     ap.add_argument("--teacher-ckpt", default="")
     args = ap.parse_args()
 
-    env_cfg = EnvConfig(sim_dt=args.sim_dt, impl=args.impl)
+    env_cfg = EnvConfig(
+        sim_dt=args.sim_dt,
+        solver_iterations=args.solver_iterations,
+        terrain=args.terrain,
+        impl=args.impl,
+    )
     train_cfg = TrainConfig(
         algo=args.algo,
         seed=args.seed,
@@ -455,7 +466,7 @@ def main():
             ap.error("--teacher-ckpt is required for --algo rma_student")
         train_rma_student(env_cfg, train_cfg, Path(args.teacher_ckpt), out_dir, not args.no_friction_dr)
     else:
-        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr, terrain=args.terrain)
+        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr)
 
 
 if __name__ == "__main__":

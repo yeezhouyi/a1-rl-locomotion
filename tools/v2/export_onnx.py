@@ -1,5 +1,5 @@
-"""Phase 3: Export Flax/JAX V2 .npz weights -> PyTorch mirror -> ONNX (opset 17)
-and verify < 1e-5 numerical parity across 1,000 random observations.
+"""Phase 3: Export Flax/JAX V2 .npz -> PyTorch mirror -> ONNX (opset 17)
++ paired policy_config.yaml + paired a1_sim2sim.xml (+ mesh assets) for deploy_cpp.
 """
 import argparse
 import json
@@ -7,6 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import yaml
+
+from tools.v2.xml_builder import write_sim2sim_xml_bundle
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ASSETS = ROOT / "assets" / "unitree_a1"
 
 
 def build_torch_policy(npz_path: Path, pcfg: dict):
@@ -117,9 +122,17 @@ def main():
         do_constant_folding=True,
     )
 
+    # Write paired policy_config.yaml and paired a1_sim2sim.xml (+ mesh assets)
     (out_onnx.parent / "policy_config.yaml").write_text(
         (run_dir / "policy_config.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
+    )
+    xml_out = write_sim2sim_xml_bundle(
+        DEFAULT_ASSETS,
+        out_onnx.parent,
+        sim_dt=float(pcfg.get("sim_dt", 0.002)),
+        terrain=str(pcfg.get("terrain", "flat")),
+        iterations=100,
     )
 
     rng = np.random.default_rng(2026)
@@ -138,7 +151,9 @@ def main():
 
     report = {
         "onnx_path": str(out_onnx),
+        "xml_path": str(xml_out),
         "algo": pcfg["algo"],
+        "sim_dt": float(pcfg.get("sim_dt", 0.002)),
         "samples": args.samples,
         "max_action_abs_err": max_act_err,
         "max_vel_est_abs_err": max_vel_err,
