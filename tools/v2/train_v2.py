@@ -1,0 +1,462 @@
+"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2."""
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import NamedTuple, Tuple
+
+import jax
+import jax.numpy as jp
+import numpy as np
+import optax
+
+from tools.v2.config import EnvConfig, TrainConfig, export_policy_config_yaml
+from tools.v2.env_a1 import A1V2Env, EnvState
+from tools.v2.networks import (
+    GaussianActorCritic,
+    RMAStudentAdapter,
+    RunningStats,
+    gaussian_entropy,
+    gaussian_log_prob,
+    init_running_stats,
+    load_checkpoint_npz,
+    normalize_obs,
+    save_checkpoint_npz,
+    update_running_stats,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ASSETS = ROOT / "assets" / "unitree_a1"
+
+
+class Transition(NamedTuple):
+    obs: jp.ndarray
+    obs_hist: jp.ndarray
+    priv_obs: jp.ndarray
+    action: jp.ndarray
+    log_prob: jp.ndarray
+    value: jp.ndarray
+    reward: jp.ndarray
+    done: jp.ndarray
+    v_gt: jp.ndarray
+    next_obs_gt: jp.ndarray
+
+
+def compute_gae(rewards, values, dones, last_val, gamma: float, gae_lambda: float):
+    def _body(carry, x):
+        gae, next_val = carry
+        rew, val, done = x
+        nonterm = 1.0 - done
+        delta = rew + gamma * next_val * nonterm - val
+        gae = delta + gamma * gae_lambda * nonterm * gae
+        return (gae, val), gae
+
+    _, adv = jax.lax.scan(
+        _body,
+        (jp.zeros_like(last_val), last_val),
+        (rewards, values, dones),
+        reverse=True,
+    )
+    return adv, adv + values
+
+
+def _norm_hist(obs_hist: jp.ndarray, obs_stats: RunningStats) -> jp.ndarray:
+    normed = normalize_obs(obs_hist, obs_stats)
+    return normed.reshape(*obs_hist.shape[:-2], -1)
+
+
+def train_ppo_family(
+    env_cfg: EnvConfig,
+    train_cfg: TrainConfig,
+    out_dir: Path,
+    use_friction_dr: bool,
+    terrain: str = "flat",
+):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    export_policy_config_yaml(out_dir / "policy_config.yaml", env_cfg, train_cfg)
+
+    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs, terrain=terrain)
+    rng = jax.random.PRNGKey(train_cfg.seed)
+    rng, k_mod, k_rst, k_net = jax.random.split(rng, 4)
+
+    if use_friction_dr and env_cfg.dr.enabled:
+        mx_batched, mx_in_axes, frictions = env.make_randomized_models(k_mod)
+    else:
+        mx_batched, mx_in_axes = env.mx, None
+        frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
+
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0)))
+    vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes)))
+
+    def step_with_autoreset(states: EnvState, actions: jp.ndarray, reset_rng: jp.ndarray):
+        next_states, rewards = vmap_step(states, actions, mx_batched)
+        next_obs_clean = next_states.obs_clean
+        reset_keys = jax.random.split(reset_rng, train_cfg.num_envs)
+        fresh_states = vmap_reset(reset_keys, mx_batched, frictions)
+        done_mask = next_states.done
+
+        def _select(fresh, curr):
+            if fresh.ndim == 0:
+                return curr
+            shape = (train_cfg.num_envs,) + (1,) * (fresh.ndim - 1)
+            return jp.where(done_mask.reshape(shape) > 0.5, fresh, curr)
+
+        final_states = jax.tree_util.tree_map(_select, fresh_states, next_states)
+        return final_states, rewards, next_states.done, next_obs_clean
+
+    model = GaussianActorCritic(
+        algo=train_cfg.algo,
+        action_dim=env_cfg.action_dim,
+        latent_dim=train_cfg.latent_dim,
+        obs_dim=env_cfg.obs_dim,
+    )
+    dummy_obs = jp.zeros((1, env_cfg.obs_dim))
+    dummy_hist = jp.zeros((1, env_cfg.obs_dim * env_cfg.history_len))
+    dummy_priv = jp.zeros((1, env_cfg.priv_dim))
+    params = model.init(k_net, dummy_obs, dummy_hist, dummy_priv, k_net)
+
+    steps_per_update = train_cfg.num_envs * train_cfg.unroll_length
+    num_updates = max(1, train_cfg.total_steps // steps_per_update)
+    total_grad_steps = num_updates * train_cfg.num_epochs * train_cfg.num_minibatches
+
+    schedule = optax.cosine_decay_schedule(
+        init_value=train_cfg.learning_rate,
+        decay_steps=max(1, total_grad_steps),
+        alpha=train_cfg.lr_end / train_cfg.learning_rate,
+    )
+    optimizer = optax.chain(
+        optax.clip_by_global_norm(train_cfg.max_grad_norm),
+        optax.adam(learning_rate=schedule, eps=1e-5),
+    )
+    opt_state = optimizer.init(params)
+
+    obs_stats = init_running_stats(env_cfg.obs_dim)
+    priv_stats = init_running_stats(env_cfg.priv_dim)
+    env_state = vmap_reset(jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions)
+
+    def make_update_step(stop_est_grad: bool):
+        @jax.jit
+        def _update(params, opt_state, env_state, obs_stats, priv_stats, rng):
+            def _rollout_step(carry, _):
+                st, r = carry
+                r, k_act, k_vae, k_rst_step = jax.random.split(r, 4)
+                o_n = normalize_obs(st.obs, obs_stats)
+                h_n = _norm_hist(st.obs_hist, obs_stats)
+                p_n = normalize_obs(st.priv_obs, priv_stats)
+
+                out = model.apply(params, o_n, h_n, p_n, k_vae, stop_est_grad=stop_est_grad)
+                std = jp.exp(out["log_std"])
+                action = out["mean"] + std * jax.random.normal(k_act, out["mean"].shape)
+                log_prob = gaussian_log_prob(action, out["mean"], out["log_std"])
+
+                next_st, reward, done, next_obs_clean = step_with_autoreset(st, action, k_rst_step)
+                next_o_n = normalize_obs(next_obs_clean, obs_stats)
+
+                trans = Transition(
+                    obs=o_n,
+                    obs_hist=h_n,
+                    priv_obs=p_n,
+                    action=action,
+                    log_prob=log_prob,
+                    value=out["value"],
+                    reward=reward,
+                    done=done,
+                    v_gt=st.v_gt,
+                    next_obs_gt=next_o_n,
+                )
+                return (next_st, r), (trans, next_st.obs, next_st.priv_obs, next_st.metrics)
+
+            rng, k_roll, k_boot, k_upd = jax.random.split(rng, 4)
+            (env_state, _), (traj, raw_obs, raw_priv, step_metrics) = jax.lax.scan(
+                _rollout_step, (env_state, k_roll), None, length=train_cfg.unroll_length
+            )
+
+            obs_stats_new = update_running_stats(obs_stats, raw_obs)
+            priv_stats_new = update_running_stats(priv_stats, raw_priv)
+
+            last_out = model.apply(
+                params,
+                normalize_obs(env_state.obs, obs_stats),
+                _norm_hist(env_state.obs_hist, obs_stats),
+                normalize_obs(env_state.priv_obs, priv_stats),
+                k_boot,
+                stop_est_grad=stop_est_grad,
+            )
+            adv, returns = compute_gae(
+                traj.reward, traj.value, traj.done, last_out["value"],
+                train_cfg.gamma, train_cfg.gae_lambda,
+            )
+            adv = (adv - jp.mean(adv)) / (jp.std(adv) + 1e-8)
+
+            batch_size = train_cfg.unroll_length * train_cfg.num_envs
+            mb_size = batch_size // train_cfg.num_minibatches
+
+            flat_traj = jax.tree_util.tree_map(lambda x: x.reshape((batch_size,) + x.shape[2:]), traj)
+            flat_adv = adv.reshape((batch_size,))
+            flat_ret = returns.reshape((batch_size,))
+
+            def _loss_fn(p, mb_tr, mb_adv, mb_ret, k_mb):
+                out = model.apply(
+                    p, mb_tr.obs, mb_tr.obs_hist, mb_tr.priv_obs, k_mb, stop_est_grad=stop_est_grad
+                )
+                new_lp = gaussian_log_prob(mb_tr.action, out["mean"], out["log_std"])
+                ratio = jp.exp(new_lp - mb_tr.log_prob)
+                pg1 = ratio * mb_adv
+                pg2 = jp.clip(ratio, 1.0 - train_cfg.clip_eps, 1.0 + train_cfg.clip_eps) * mb_adv
+                pg_loss = -jp.mean(jp.minimum(pg1, pg2))
+
+                vf_loss = 0.5 * jp.mean(jp.square(out["value"] - mb_ret))
+                ent = jp.mean(gaussian_entropy(out["log_std"]))
+
+                vel_loss = jp.float32(0.0)
+                rec_loss = jp.float32(0.0)
+                kl_loss = jp.float32(0.0)
+                vel_mae = jp.float32(0.0)
+
+                if train_cfg.algo == "asym_est":
+                    vel_loss = jp.mean(jp.sum(jp.square(out["v_hat"] - mb_tr.v_gt), axis=-1))
+                    vel_mae = jp.mean(jp.abs(out["v_hat"] - mb_tr.v_gt))
+                    rec_loss = jp.mean(jp.square(out["o_next_hat"] - mb_tr.next_obs_gt))
+                    kl_loss = -0.5 * jp.mean(
+                        jp.sum(
+                            1.0 + out["z_logvar"] - jp.square(out["z_mu"]) - jp.exp(out["z_logvar"]),
+                            axis=-1,
+                        )
+                    )
+
+                est_loss = (
+                    train_cfg.est_vel_coef * vel_loss
+                    + train_cfg.est_rec_coef * rec_loss
+                    + train_cfg.est_kl_coef * kl_loss
+                )
+                total = pg_loss + train_cfg.vf_coef * vf_loss - train_cfg.ent_coef * ent + est_loss
+                aux_info = {
+                    "pg_loss": pg_loss,
+                    "vf_loss": vf_loss,
+                    "entropy": ent,
+                    "vel_loss": vel_loss,
+                    "vel_mae": vel_mae,
+                    "rec_loss": rec_loss,
+                    "kl_loss": kl_loss,
+                }
+                return total, aux_info
+
+            grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
+
+            def _epoch(carry, _):
+                p, os_, r_ = carry
+                r_, k_perm, k_mbs = jax.random.split(r_, 3)
+                perm = jax.random.permutation(k_perm, batch_size)
+                mb_keys = jax.random.split(k_mbs, train_cfg.num_minibatches)
+
+                def _minibatch(c, idx_and_key):
+                    p_, os__ = c
+                    idx, km = idx_and_key
+                    mb_tr = jax.tree_util.tree_map(lambda x: x[idx], flat_traj)
+                    (_, info), grads = grad_fn(p_, mb_tr, flat_adv[idx], flat_ret[idx], km)
+                    updates, os__ = optimizer.update(grads, os__, p_)
+                    p_ = optax.apply_updates(p_, updates)
+                    return (p_, os__), info
+
+                indices = perm.reshape((train_cfg.num_minibatches, mb_size))
+                (p, os_), infos = jax.lax.scan(_minibatch, (p, os_), (indices, mb_keys))
+                return (p, os_, r_), jax.tree_util.tree_map(jp.mean, infos)
+
+            (params, opt_state, _), epoch_infos = jax.lax.scan(
+                _epoch, (params, opt_state, k_upd), None, length=train_cfg.num_epochs
+            )
+            train_info = jax.tree_util.tree_map(jp.mean, epoch_infos)
+            train_info["mean_reward"] = jp.mean(traj.reward)
+            train_info["done_rate"] = jp.mean(traj.done)
+            train_info["lin_vel_err"] = jp.mean(step_metrics["lin_vel_err"])
+            train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
+            train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
+            return params, opt_state, env_state, obs_stats_new, priv_stats_new, rng, train_info
+
+        return _update
+
+    update_stop_grad = make_update_step(stop_est_grad=True)
+    update_full_grad = make_update_step(stop_est_grad=False)
+    stop_grad_cutoff = int(num_updates * train_cfg.est_stop_grad_frac)
+
+    t0 = time.perf_counter()
+    progress_path = out_dir / "progress.jsonl"
+    print(f"[V2] algo={train_cfg.algo} terrain={terrain} envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} "
+          f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
+
+    for u in range(1, num_updates + 1):
+        fn = update_stop_grad if (train_cfg.algo == "asym_est" and u <= stop_grad_cutoff) else update_full_grad
+        params, opt_state, env_state, obs_stats, priv_stats, rng, info = fn(
+            params, opt_state, env_state, obs_stats, priv_stats, rng
+        )
+        if u == 1 or u % train_cfg.log_interval_updates == 0 or u == num_updates:
+            elapsed = time.perf_counter() - t0
+            steps_done = u * steps_per_update
+            row = {
+                "update": u,
+                "steps": int(steps_done),
+                "elapsed_s": round(elapsed, 2),
+                "sps": round(steps_done / max(elapsed, 1e-6), 1),
+                "stop_est_grad": bool(train_cfg.algo == "asym_est" and u <= stop_grad_cutoff),
+                **{k: round(float(v), 5) for k, v in info.items()},
+            }
+            with progress_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+
+        if u % train_cfg.save_interval_updates == 0 or u == num_updates:
+            save_checkpoint_npz(out_dir / "latest.npz", params, obs_stats, priv_stats)
+
+    p_loaded, os_loaded, ps_loaded = load_checkpoint_npz(out_dir / "latest.npz")
+    k_chk = jax.random.PRNGKey(2026)
+    o_chk = jax.random.normal(k_chk, (16, env_cfg.obs_dim))
+    h_chk = jax.random.normal(k_chk, (16, env_cfg.obs_dim * env_cfg.history_len))
+    pr_chk = jax.random.normal(k_chk, (16, env_cfg.priv_dim))
+    ref = model.apply(params, o_chk, h_chk, pr_chk, k_chk, deterministic=True)["mean"]
+    got = model.apply(p_loaded, o_chk, h_chk, pr_chk, k_chk, deterministic=True)["mean"]
+    max_err = float(jp.max(jp.abs(ref - got)))
+    assert max_err < 1e-5, f"Checkpoint parity failed: {max_err}"
+    print(f"[V2] Done. Saved {out_dir / 'latest.npz'} (restore max_abs_err={max_err:.2e})", flush=True)
+
+
+def train_rma_student(
+    env_cfg: EnvConfig,
+    train_cfg: TrainConfig,
+    teacher_ckpt: Path,
+    out_dir: Path,
+    use_friction_dr: bool,
+):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    export_policy_config_yaml(out_dir / "policy_config.yaml", env_cfg, train_cfg)
+
+    t_params, obs_stats, priv_stats = load_checkpoint_npz(teacher_ckpt)
+    teacher = GaussianActorCritic(
+        algo="rma_teacher",
+        action_dim=env_cfg.action_dim,
+        latent_dim=train_cfg.latent_dim,
+        obs_dim=env_cfg.obs_dim,
+    )
+    adapter = RMAStudentAdapter(latent_dim=train_cfg.latent_dim)
+
+    env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=train_cfg.num_envs)
+    rng = jax.random.PRNGKey(train_cfg.seed)
+    rng, k_mod, k_rst, k_adp = jax.random.split(rng, 4)
+
+    if use_friction_dr and env_cfg.dr.enabled:
+        mx_batched, mx_in_axes, frictions = env.make_randomized_models(k_mod)
+    else:
+        mx_batched, mx_in_axes = env.mx, None
+        frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
+
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0)))
+    vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes)))
+
+    adp_params = adapter.init(k_adp, jp.zeros((1, env_cfg.obs_dim * env_cfg.history_len)))
+    opt = optax.chain(optax.clip_by_global_norm(1.0), optax.adam(5e-4))
+    opt_state = opt.init(adp_params)
+
+    env_state = vmap_reset(jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions)
+    steps_per_update = train_cfg.num_envs * train_cfg.unroll_length
+    num_updates = max(1, train_cfg.total_steps // steps_per_update)
+
+    @jax.jit
+    def _dagger_update(adp_p, os_, st, r):
+        def _rollout(carry, _):
+            s, r_ = carry
+            r_, k_rst_s, k_d = jax.random.split(r_, 3)
+            o_n = normalize_obs(s.obs, obs_stats)
+            h_n = _norm_hist(s.obs_hist, obs_stats)
+            p_n = normalize_obs(s.priv_obs, priv_stats)
+
+            z_gt = teacher.apply(t_params, o_n, h_n, p_n, k_d, deterministic=True)["z_gt"]
+            z_hat = adapter.apply(adp_p, h_n)
+            x = jp.concatenate([o_n, z_hat], axis=-1)
+            for layer_name in ("Dense_0", "Dense_1", "Dense_2"):
+                w = t_params["params"]["actor"][layer_name]["kernel"]
+                b = t_params["params"]["actor"][layer_name]["bias"]
+                x = jax.nn.elu(x @ w + b)
+            w_out = t_params["params"]["actor"]["Dense_3"]["kernel"]
+            b_out = t_params["params"]["actor"]["Dense_3"]["bias"]
+            action = x @ w_out + b_out
+
+            next_s, _ = vmap_step(s, action, mx_batched)
+            fresh = vmap_reset(jax.random.split(k_rst_s, train_cfg.num_envs), mx_batched, frictions)
+            done = next_s.done
+            next_s = jax.tree_util.tree_map(
+                lambda f, c: c if f.ndim == 0 else jp.where(done.reshape((train_cfg.num_envs,) + (1,) * (f.ndim - 1)) > 0.5, f, c),
+                fresh,
+                next_s,
+            )
+            return (next_s, r_), (h_n, z_gt)
+
+        r, k_r = jax.random.split(r)
+        (st, _), (h_batch, z_batch) = jax.lax.scan(_rollout, (st, k_r), None, length=train_cfg.unroll_length)
+        h_flat = h_batch.reshape((-1, h_batch.shape[-1]))
+        z_flat = z_batch.reshape((-1, z_batch.shape[-1]))
+
+        def _loss(p):
+            pred = adapter.apply(p, h_flat)
+            return jp.mean(jp.sum(jp.square(pred - z_flat), axis=-1))
+
+        loss, grads = jax.value_and_grad(_loss)(adp_p)
+        updates, os_ = opt.update(grads, os_, adp_p)
+        adp_p = optax.apply_updates(adp_p, updates)
+        return adp_p, os_, st, r, loss
+
+    t0 = time.perf_counter()
+    for u in range(1, num_updates + 1):
+        adp_params, opt_state, env_state, rng, loss = _dagger_update(adp_params, opt_state, env_state, rng)
+        if u == 1 or u % train_cfg.log_interval_updates == 0 or u == num_updates:
+            row = {
+                "update": u,
+                "steps": int(u * steps_per_update),
+                "elapsed_s": round(time.perf_counter() - t0, 2),
+                "latent_mse": round(float(loss), 6),
+            }
+            with (out_dir / "progress.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+
+    merged_params = {
+        "params": {
+            "actor": t_params["params"]["actor"],
+            "adapter": adp_params["params"]["adapter"],
+        }
+    }
+    save_checkpoint_npz(out_dir / "latest.npz", merged_params, obs_stats, priv_stats)
+    print(f"[V2] RMA Student done -> {out_dir / 'latest.npz'}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--algo", default="asym_est", choices=["dr_ppo", "oracle", "rma_teacher", "rma_student", "asym_est"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--envs", type=int, default=1024)
+    ap.add_argument("--steps", type=int, default=30_000_000)
+    ap.add_argument("--sim-dt", type=float, default=0.004)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
+    ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
+    ap.add_argument("--no-friction-dr", action="store_true")
+    ap.add_argument("--teacher-ckpt", default="")
+    args = ap.parse_args()
+
+    env_cfg = EnvConfig(sim_dt=args.sim_dt, impl=args.impl)
+    train_cfg = TrainConfig(
+        algo=args.algo,
+        seed=args.seed,
+        num_envs=args.envs,
+        total_steps=args.steps,
+    )
+    out_dir = Path(args.out)
+
+    if args.algo == "rma_student":
+        if not args.teacher_ckpt:
+            ap.error("--teacher-ckpt is required for --algo rma_student")
+        train_rma_student(env_cfg, train_cfg, Path(args.teacher_ckpt), out_dir, not args.no_friction_dr)
+    else:
+        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr, terrain=args.terrain)
+
+
+if __name__ == "__main__":
+    main()

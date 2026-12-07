@@ -1,0 +1,153 @@
+"""Phase 3: Export Flax/JAX V2 .npz weights -> PyTorch mirror -> ONNX (opset 17)
+and verify < 1e-5 numerical parity across 1,000 random observations.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+
+def build_torch_policy(npz_path: Path, pcfg: dict):
+    import torch
+    from torch import nn
+
+    raw = np.load(npz_path, allow_pickle=False)
+    algo = pcfg["algo"]
+    obs_dim = int(pcfg["obs_dim"])
+    hist_len = int(pcfg["history_len"])
+
+    obs_mean = torch.tensor(raw["obs_stats/mean"], dtype=torch.float32)
+    obs_std = torch.sqrt(torch.tensor(raw["obs_stats/var"], dtype=torch.float32) + 1e-6)
+
+    def load_linear(prefix: str) -> nn.Linear:
+        w = raw[f"params/{prefix}/kernel"]
+        b = raw[f"params/{prefix}/bias"]
+        layer = nn.Linear(w.shape[0], w.shape[1])
+        with torch.no_grad():
+            layer.weight.copy_(torch.tensor(w.T, dtype=torch.float32))
+            layer.bias.copy_(torch.tensor(b, dtype=torch.float32))
+        return layer
+
+    class A1V2OnnxPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.algo = algo
+            self.obs_dim = obs_dim
+            self.hist_len = hist_len
+            self.register_buffer("obs_mean", obs_mean)
+            self.register_buffer("obs_std", obs_std)
+
+            if algo == "asym_est":
+                self.enc_fc0 = load_linear("params/enc_fc0")
+                self.enc_fc1 = load_linear("params/enc_fc1")
+                self.enc_vel = load_linear("params/enc_vel")
+                self.enc_z_mu = load_linear("params/enc_z_mu")
+            elif algo == "rma_student":
+                self.adp_0 = load_linear("params/adapter/Dense_0")
+                self.adp_1 = load_linear("params/adapter/Dense_1")
+                self.adp_2 = load_linear("params/adapter/Dense_2")
+
+            self.act_0 = load_linear("params/actor/Dense_0")
+            self.act_1 = load_linear("params/actor/Dense_1")
+            self.act_2 = load_linear("params/actor/Dense_2")
+            self.act_3 = load_linear("params/actor/Dense_3")
+            self.elu = nn.ELU()
+
+        def forward(self, obs_hist_raw: torch.Tensor):
+            b = obs_hist_raw.shape[0]
+            h_frames = obs_hist_raw.view(b, self.hist_len, self.obs_dim)
+            h_norm = torch.clamp((h_frames - self.obs_mean) / self.obs_std, -10.0, 10.0)
+            o_t = h_norm[:, -1, :]
+            h_flat = h_norm.reshape(b, self.hist_len * self.obs_dim)
+
+            if self.algo == "asym_est":
+                h = self.elu(self.enc_fc0(h_flat))
+                h = self.elu(self.enc_fc1(h))
+                v_hat = self.enc_vel(h)
+                z_mu = self.enc_z_mu(h)
+                actor_in = torch.cat([o_t, v_hat, z_mu], dim=-1)
+            elif self.algo == "rma_student":
+                z_hat = self.adp_2(self.elu(self.adp_1(self.elu(self.adp_0(h_flat)))))
+                v_hat = torch.zeros((b, 3), dtype=obs_hist_raw.dtype, device=obs_hist_raw.device)
+                actor_in = torch.cat([o_t, z_hat], dim=-1)
+            elif self.algo == "dr_ppo":
+                v_hat = torch.zeros((b, 3), dtype=obs_hist_raw.dtype, device=obs_hist_raw.device)
+                actor_in = o_t
+            else:
+                raise ValueError(f"ONNX export is for blind policies, got {self.algo}")
+
+            x = self.elu(self.act_0(actor_in))
+            x = self.elu(self.act_1(x))
+            x = self.elu(self.act_2(x))
+            action = torch.clamp(self.act_3(x), -1.0, 1.0)
+            return action, v_hat
+
+    return A1V2OnnxPolicy().eval()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--out", default="deploy_cpp/models/a1_policy.onnx")
+    ap.add_argument("--samples", type=int, default=1000)
+    args = ap.parse_args()
+
+    import onnxruntime as ort
+    import torch
+
+    run_dir = Path(args.run_dir)
+    pcfg = yaml.safe_load((run_dir / "policy_config.yaml").read_text(encoding="utf-8"))
+    npz_path = run_dir / "latest.npz"
+    out_onnx = Path(args.out)
+    out_onnx.parent.mkdir(parents=True, exist_ok=True)
+
+    model = build_torch_policy(npz_path, pcfg)
+    flat_dim = int(pcfg["history_flat_dim"])
+    dummy = torch.zeros((1, flat_dim), dtype=torch.float32)
+
+    torch.onnx.export(
+        model,
+        (dummy,),
+        str(out_onnx),
+        opset_version=17,
+        input_names=["obs_hist"],
+        output_names=["action", "vel_est"],
+        do_constant_folding=True,
+    )
+
+    (out_onnx.parent / "policy_config.yaml").write_text(
+        (run_dir / "policy_config.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    rng = np.random.default_rng(2026)
+    test_x = rng.normal(0.0, 0.5, size=(args.samples, flat_dim)).astype(np.float32)
+
+    sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+    max_act_err = 0.0
+    max_vel_err = 0.0
+    with torch.inference_mode():
+        for i in range(args.samples):
+            xi = test_x[i : i + 1]
+            pt_act, pt_vel = model(torch.from_numpy(xi))
+            ort_act, ort_vel = sess.run(None, {"obs_hist": xi})
+            max_act_err = max(max_act_err, float(np.max(np.abs(pt_act.numpy() - ort_act))))
+            max_vel_err = max(max_vel_err, float(np.max(np.abs(pt_vel.numpy() - ort_vel))))
+
+    report = {
+        "onnx_path": str(out_onnx),
+        "algo": pcfg["algo"],
+        "samples": args.samples,
+        "max_action_abs_err": max_act_err,
+        "max_vel_est_abs_err": max_vel_err,
+        "passed_1e5": bool(max_act_err < 1e-5 and max_vel_err < 1e-5),
+    }
+    print(json.dumps(report, indent=2))
+    if not report["passed_1e5"]:
+        raise RuntimeError(f"ONNX parity check failed: {report}")
+
+
+if __name__ == "__main__":
+    main()
