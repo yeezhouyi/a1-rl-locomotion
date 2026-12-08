@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test]" pyyaml
+      # Asset-free only: test_contracts.py / test_terrain.py require
+      # assets/unitree_a1/a1.xml, which is not vendored in git.
+      - name: Run asset-free V1 + V2 unit tests
+        run: |
+          python -m pytest -q \
+            tests/test_v2_core.py \
+            tests/test_action_entropy.py \
+            tests/test_sensors.py
+
+  cpp-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download MuJoCo & ONNX Runtime C++ SDKs
+        run: |
+          mkdir -p /tmp/sdk
+          curl -fsSL https://github.com/google-deepmind/mujoco/releases/download/3.15.0/mujoco-3.15.0-linux-x86_64.tar.gz \
+            | tar -xz -C /tmp/sdk
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz \
+            | tar -xz -C /tmp/sdk
+      - name: Configure, build, and run C++17 tests
+        run: |
+          cmake -S deploy_cpp -B deploy_cpp/build \
+            -DMUJOCO_DIR=/tmp/sdk/mujoco-3.15.0 \
+            -DONNXRUNTIME_DIR=/tmp/sdk/onnxruntime-linux-x64-1.20.1
+          cmake --build deploy_cpp/build -j
+          ctest --test-dir deploy_cpp/build --output-on-failure
