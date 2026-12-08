@@ -12,17 +12,20 @@
 
 namespace a1v2 {
 
+// Zero-heap-allocation hot-path ONNX Runtime C++ policy runner.
+// Supports arbitrary history_len (e.g. H=6 or H=10) loaded from policy_config.yaml.
 class OnnxPolicyRunner {
  public:
   static constexpr int kObsDim = 45;
-  static constexpr int kHistLen = 6;
-  static constexpr int kFlatDim = kObsDim * kHistLen;  // 270
   static constexpr int kActDim = 12;
   static constexpr int kVelDim = 3;
 
-  explicit OnnxPolicyRunner(const std::string& onnx_path)
-      : env_(ORT_LOGGING_LEVEL_WARNING, "a1_v2"),
-        mem_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
+  explicit OnnxPolicyRunner(const std::string& onnx_path, int hist_len = 6)
+      : hist_len_(hist_len),
+        flat_dim_(kObsDim * hist_len),
+        env_(ORT_LOGGING_LEVEL_WARNING, "a1_v2"),
+        mem_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)),
+        hist_buf_(flat_dim_, 0.0f) {
     Ort::SessionOptions opts;
     opts.SetIntraOpNumThreads(1);
     opts.SetInterOpNumThreads(1);
@@ -30,7 +33,7 @@ class OnnxPolicyRunner {
 
     session_ = std::make_unique<Ort::Session>(env_, onnx_path.c_str(), opts);
 
-    input_shape_ = {1, kFlatDim};
+    input_shape_ = {1, flat_dim_};
     act_shape_ = {1, kActDim};
     vel_shape_ = {1, kVelDim};
 
@@ -43,7 +46,7 @@ class OnnxPolicyRunner {
   }
 
   void ResetColdStart(const std::array<float, kObsDim>& init_obs) {
-    for (int h = 0; h < kHistLen; ++h) {
+    for (int h = 0; h < hist_len_; ++h) {
       std::copy(init_obs.begin(), init_obs.end(), hist_buf_.begin() + h * kObsDim);
     }
     initialized_ = true;
@@ -56,8 +59,8 @@ class OnnxPolicyRunner {
       ResetColdStart(obs);
     } else {
       std::memmove(hist_buf_.data(), hist_buf_.data() + kObsDim,
-                   sizeof(float) * (kFlatDim - kObsDim));
-      std::copy(obs.begin(), obs.end(), hist_buf_.begin() + (kFlatDim - kObsDim));
+                   sizeof(float) * (flat_dim_ - kObsDim));
+      std::copy(obs.begin(), obs.end(), hist_buf_.begin() + (flat_dim_ - kObsDim));
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -72,11 +75,13 @@ class OnnxPolicyRunner {
   }
 
  private:
+  int hist_len_;
+  int flat_dim_;
   Ort::Env env_;
   Ort::MemoryInfo mem_info_;
   std::unique_ptr<Ort::Session> session_;
 
-  std::array<float, kFlatDim> hist_buf_{};
+  std::vector<float> hist_buf_;
   std::array<float, kActDim> act_buf_{};
   std::array<float, kVelDim> vel_buf_{};
 

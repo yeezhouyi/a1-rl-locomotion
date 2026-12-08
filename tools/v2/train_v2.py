@@ -202,7 +202,6 @@ def train_ppo_family(
             flat_adv = adv.reshape((batch_size,))
             flat_ret = returns.reshape((batch_size,))
 
-            # Anneal ent_coef 0.01 -> 0.002 after first 20% to sharpen late-stage gait
             ent_coef = jp.where(progress < 0.20, train_cfg.ent_coef, 0.002)
 
             def _loss_fn(p, mb_tr, mb_adv, mb_ret, k_mb):
@@ -305,8 +304,8 @@ def train_ppo_family(
     t0 = time.perf_counter()
     t_steady = None
     progress_path = out_dir / "progress.jsonl"
-    print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} envs={train_cfg.num_envs} "
-          f"sim_dt={env_cfg.sim_dt} iters={env_cfg.solver_iterations} "
+    print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} H={env_cfg.history_len} "
+          f"envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} iters={env_cfg.solver_iterations} "
           f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
@@ -462,6 +461,7 @@ def main():
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=30_000_000)
     ap.add_argument("--sim-dt", type=float, default=0.002)
+    ap.add_argument("--history-len", type=int, default=6)
     ap.add_argument("--solver-iterations", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
@@ -472,6 +472,7 @@ def main():
 
     env_cfg = EnvConfig(
         sim_dt=args.sim_dt,
+        history_len=args.history_len,
         solver_iterations=args.solver_iterations,
         terrain=args.terrain,
         impl=args.impl,

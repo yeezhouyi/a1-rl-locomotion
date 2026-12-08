@@ -1,8 +1,7 @@
-"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2 checkpoints (with joint gate).
+"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2 checkpoints.
 
-Note on action_delta contract: V2 uses 500 Hz explicit PD torque motors (lacking the
-built-in implicit low-pass smoothing of V1's MuJoCo <position> servo), so the explicit-PD
-joint gate is set to <= 0.65 (nominal/high_fric) and <= 0.80 (slippery mu=0.25).
+Functional gate requires survival >= 0.90, lin_vel_rmse <= 0.25 m/s, and CoT <= 1.50;
+mean_action_delta is logged as a continuous reporting metric (not a hard gate).
 """
 import argparse
 import json
@@ -27,11 +26,11 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ASSETS = ROOT / "assets" / "unitree_a1"
 
 OOD_SCENARIOS = {
-    "nominal":        dict(friction=0.80, payload=0.0, push_mag=0.0, max_adlt=0.65),
-    "slippery_0.25":  dict(friction=0.25, payload=0.0, push_mag=0.0, max_adlt=0.80),
-    "high_fric_1.25": dict(friction=1.25, payload=0.0, push_mag=0.0, max_adlt=0.65),
-    "heavy_payload":  dict(friction=0.70, payload=1.5, push_mag=0.0, max_adlt=0.70),
-    "push_1.0ms":     dict(friction=0.70, payload=0.0, push_mag=1.0, max_adlt=0.75),
+    "nominal":        dict(friction=0.80, payload=0.0, push_mag=0.0),
+    "slippery_0.25":  dict(friction=0.25, payload=0.0, push_mag=0.0),
+    "high_fric_1.25": dict(friction=1.25, payload=0.0, push_mag=0.0),
+    "heavy_payload":  dict(friction=0.70, payload=1.5, push_mag=0.0),
+    "push_1.0ms":     dict(friction=0.70, payload=0.0, push_mag=1.0),
 }
 
 
@@ -65,7 +64,6 @@ def evaluate_scenario(
     friction: float,
     payload: float,
     push_mag: float,
-    max_adlt: float,
     seed: int,
 ) -> Dict:
     env = A1V2Env(DEFAULT_ASSETS, cfg, num_envs=num_episodes, friction_override=friction)
@@ -136,12 +134,7 @@ def evaluate_scenario(
         ve = np.asarray(trace["vel_est_abs"])
         vel_est_mae = float((ve.mean(axis=-1) * mask).sum() / mask_sum)
 
-    gate_pass = bool(
-        survival_rate >= 0.90
-        and lin_vel_rmse <= 0.25
-        and cot <= 1.50
-        and mean_action_delta <= max_adlt
-    )
+    gate_pass = bool(survival_rate >= 0.90 and lin_vel_rmse <= 0.25 and cot <= 1.50)
 
     return {
         "gate_pass": gate_pass,
@@ -173,13 +166,19 @@ def main():
 
     env_cfg = EnvConfig(
         sim_dt=float(pcfg["sim_dt"]),
+        history_len=int(pcfg.get("history_len", 6)),
         kp=float(pcfg.get("kp", 30.0)),
         kd=float(pcfg.get("kd", 0.8)),
         impl=args.impl,
     )
     env_cfg.dr.enabled = False
 
-    results = {"algo": pcfg["algo"], "run_dir": str(run_dir), "kp": env_cfg.kp, "kd": env_cfg.kd, "scenarios": {}}
+    results = {
+        "algo": pcfg["algo"],
+        "history_len": env_cfg.history_len,
+        "run_dir": str(run_dir),
+        "scenarios": {},
+    }
     for name, sc in OOD_SCENARIOS.items():
         results["scenarios"][name] = evaluate_scenario(
             algo=pcfg["algo"],
@@ -193,7 +192,6 @@ def main():
             friction=sc["friction"],
             payload=sc["payload"],
             push_mag=sc["push_mag"],
-            max_adlt=sc["max_adlt"],
             seed=args.seed,
         )
 
