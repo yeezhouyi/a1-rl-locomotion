@@ -38,14 +38,17 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
   - `PyTorch <-> ONNX Runtime`: max action error **`3.64e-6`**, max velocity estimate error **`6.56e-7`**
   - Gate (`< 1e-5`): **PASS (`true`)**
 - **Solver floor audit (`tools/v2/solver_probe.py`)**: Warp (`iterations=12`) vs CPU MuJoCo (`iterations=100`) open-loop 4 s trajectory floor = `0.0081 rad` (`0.46°`).
-- **C++17 zero-allocation deployment (`deploy_cpp/build/a1_sim2sim`)**:
-  - 50 Hz ONNX Runtime C++ + 500 Hz explicit PD torque loop + **15 ms delay ring queue** + **1.0 m/s lateral pushes** in CPU MuJoCo (`a1_sim2sim.xml`):
-  - **`fallen = false`** (zero-shot transfer without fine-tuning)
-  - Inference latency: **`p50 = 48.2 μs` (0.048 ms)**, **`p99 = 105.0 μs` (0.105 ms)** — **4.8× faster** than the `< 0.50 ms` real-time gate.
+- **C++17 zero-allocation deployment (`deploy_cpp/build/a1_sim2sim`)** — policy `v2_p2_stairboost_30m` (the same checkpoint behind Fig. 2, so Phase 2/3/4 share one provenance):
+  - 50 Hz ONNX Runtime C++ + 500 Hz explicit PD torque loop + **15 ms delay ring queue** + **±1.0 m/s bidirectional lateral pushes** at `t = 5 s` and `t = 10 s`, on the **flat** deployment target `a1_sim2sim.xml` (62 geoms; the deploy XML is forced to `terrain="flat"` so training terrain can never leak into the target scene):
+  - **`fallen = false`**, 750 samples @ 50 Hz over 15 s (`t = 0.00–14.98 s`, uniform `dt = 0.02 s`).
+  - **Velocity tracking (`cmd_vx = 0.8 m/s`)**, steady-state window `t >= 1.0 s` (700 samples): `mean_vx = 0.692 m/s`, **`RMSE = 0.132 m/s`**, `std = 0.075 m/s`. Over all 750 samples the same metrics are `0.678 m/s` / `0.163 m/s` — the difference comes entirely from the 0–0.5 s startup transient, where `vx_gt` briefly dips to `-0.160 m/s` while the robot settles from its initial pose.
+  - **Blind estimator**: `est_mae = 0.045 m/s` on the same `t >= 1.0 s` window (`0.046 m/s` over all 750 samples); ONNX $\hat{v}_t$ vs MuJoCo ground truth, includes both push transients.
+  - **Post-push recovery (`8.5–15.0 s`)**: `mean_vx = 0.695 m/s`, `min_vx = 0.450 m/s`, **zero negative-velocity samples**, `mean_base_z = 0.204 m`, `min_base_z = 0.173 m` — well above the `0.13 m` fall threshold; no stall.
+  - Inference latency: **`p50 = 41.1 μs` (0.041 ms)**, **`p99 = 110.6 μs` (0.111 ms)**, max `196.9 μs` — **4.5× margin** against the `< 0.50 ms` real-time gate.
 
 ## 4. Media & Artifacts
 
 - `docs/media/fig1_algo_ood_coldstart.png`: Phase 1 4-algorithm OOD RMSE + cold-start curves (3-seed mean ± std)
 - `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap — **generated from `v2_p2_stairboost_30m`** (30M continuation run, 32 episodes/lane, 12 s horizon, 6.24 m success threshold), *not* from the 100M run whose high-level curriculum caused low-level forgetting (see §2)
-- `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under pushes + latency histogram
-- `docs/media/a1_v2_sim2sim_30s.mp4`: 30 s @ 50 fps CPU MuJoCo Sim2Sim demo video with real-time HUD overlay
+- `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under ±1.0 m/s pushes + inference latency histogram — from `v2_p2_stairboost_30m` on the flat deploy scene
+- `docs/media/a1_v2_sim2sim_30s.mp4`: 30 s @ 50 fps CPU MuJoCo Sim2Sim demo (HUD: ONNX `p50/p99`, 15 ms delay, $\hat{v}_t$ vs $v_t^{\text{gt}}$, push markers) — from `v2_p2_stairboost_30m`
