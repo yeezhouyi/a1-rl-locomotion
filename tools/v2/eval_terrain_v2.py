@@ -1,8 +1,13 @@
 """Phase 2: Evaluate a V2 policy across all 30 curriculum lanes (3 families x 10 levels).
 
-Writes terrain_eval.json containing success_matrix (3 x 10), per-family summary,
-and specifically highlights the Phase 2 Gate: 10 cm stairs (Level 8, index 7: 10 cm riser)
-traversal rate >= 85%.
+Each environment is cleanly placed on its exact (family, level) lane with
+mjx.forward() + recomputed obs / priv_obs / H-frame cold-start obs_hist so the
+first control step sees true lane state with zero stale reset artifacts.
+
+Traversal success criterion (matches Phase 2 plan):
+  survived full horizon AND forward progress dx >= 0.80 * expected_dx
+  (at cmd_vx=0.65 m/s, horizon=600 -> 12 s, expected_dx=7.80 m, threshold=6.24 m,
+   which clears the full obstacle span of stairs [4.6 m], slopes [6.0 m], and blocks [6.0 m]).
 
 Usage:
   python -m tools.v2.eval_terrain_v2 --run-dir outputs/v2_p2_curr_s0 --episodes-per-lane 32
@@ -13,6 +18,7 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jp
+from mujoco import mjx
 import numpy as np
 import yaml
 
@@ -21,7 +27,6 @@ from tools.v2.env_a1 import A1V2Env
 from tools.v2.eval_v2 import _run_actor_from_params
 from tools.v2.networks import load_checkpoint_npz, normalize_obs
 from tools.v2.terrain_curriculum import (
-    FAMILY_SPACING_X,
     NUM_FAMILIES,
     NUM_LEVELS,
     lane_spawn_xy,
@@ -39,6 +44,7 @@ def main():
     ap.add_argument("--episodes-per-lane", type=int, default=32)
     ap.add_argument("--horizon", type=int, default=600, help="600 steps = 12 s at 50 Hz")
     ap.add_argument("--cmd-vx", type=float, default=0.65)
+    ap.add_argument("--success-frac", type=float, default=0.80, help="Required fraction of expected_dx")
     ap.add_argument("--seed", type=int, default=200)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--out", default="")
@@ -60,23 +66,40 @@ def main():
     env_cfg.dr.enabled = False
     env = A1V2Env(DEFAULT_ASSETS, env_cfg, num_envs=total_envs, terrain="curriculum")
 
-    vmap_reset = jax.jit(jax.vmap(env.reset))
+    fixed_cmd_1d = jp.array([args.cmd_vx, 0.0, 0.0], dtype=jp.float32)
+
+    def reset_on_lane(rng_i, fam_i, lvl_i):
+        st = env.reset(rng_i)
+        sx_i, sy_i = lane_spawn_xy(fam_i, lvl_i)
+        sz_i = env.ground_height_fn(sx_i, sy_i) + 0.30
+        qpos = st.data.qpos.at[0].set(sx_i).at[1].set(sy_i).at[2].set(sz_i)
+        qpos = qpos.at[3:7].set(jp.array([1.0, 0.0, 0.0, 0.0], dtype=jp.float32))
+        data = mjx.forward(env.mx, st.data.replace(qpos=qpos, qvel=jp.zeros(18, dtype=jp.float32)))
+        obs, obs_clean, priv_obs, v_gt, contacts = env._compute_obs(
+            data, fixed_cmd_1d, st.last_action, st.dr_params, st.push_vel, st.rng
+        )
+        obs_hist = jp.broadcast_to(obs[None, :], (env_cfg.history_len, env_cfg.obs_dim))
+        return st._replace(
+            data=data,
+            obs=obs,
+            obs_clean=obs_clean,
+            obs_hist=obs_hist,
+            priv_obs=priv_obs,
+            v_gt=v_gt,
+            last_contact=contacts,
+            cmd=fixed_cmd_1d,
+        )
+
+    vmap_reset_lane = jax.jit(jax.vmap(reset_on_lane))
     vmap_step = jax.jit(jax.vmap(env.step))
 
+    fams = np.repeat(np.arange(NUM_FAMILIES, dtype=np.int32), NUM_LEVELS * args.episodes_per_lane)
+    lvls = np.tile(np.repeat(np.arange(NUM_LEVELS, dtype=np.int32), args.episodes_per_lane), NUM_FAMILIES)
+    sx_np = np.asarray(lane_spawn_xy(jp.asarray(fams), jp.asarray(lvls))[0])
+
     rng = jax.random.PRNGKey(args.seed)
-    state = vmap_reset(jax.random.split(rng, total_envs))
-
-    # Assign exact (family, level) spawn coordinates to each env slice
-    fams = np.repeat(np.arange(NUM_FAMILIES), NUM_LEVELS * args.episodes_per_lane)
-    lvls = np.tile(np.repeat(np.arange(NUM_LEVELS), args.episodes_per_lane), NUM_FAMILIES)
-    sx, sy = lane_spawn_xy(jp.asarray(fams), jp.asarray(lvls))
-    sz = env.ground_height_fn(sx, sy) + 0.30
-
-    qpos = state.data.qpos.at[:, 0].set(sx).at[:, 1].set(sy).at[:, 2].set(sz)
-    qpos = qpos.at[:, 3:7].set(jp.array([1.0, 0.0, 0.0, 0.0], dtype=jp.float32))
-    data = jax.vmap(env.mx.__class__ and (lambda d: jax.lax.stop_gradient(d)))(state.data.replace(qpos=qpos))
-    fixed_cmd = jp.broadcast_to(jp.array([args.cmd_vx, 0.0, 0.0], dtype=jp.float32), (total_envs, 3))
-    state = state._replace(data=data, cmd=fixed_cmd)
+    state = vmap_reset_lane(jax.random.split(rng, total_envs), jp.asarray(fams), jp.asarray(lvls))
+    fixed_cmd = jp.broadcast_to(fixed_cmd_1d, (total_envs, 3))
 
     algo = pcfg["algo"]
     latent_dim = int(pcfg["latent_dim"])
@@ -100,24 +123,34 @@ def main():
         return final_st.data.qpos[:, 0], final_alive
 
     final_x, final_alive = _rollout(state)
-    dx = np.asarray(final_x) - np.asarray(sx)
+    dx = np.asarray(final_x) - sx_np
     alive_np = np.asarray(final_alive) > 0.5
-    # Traversal success: survived full horizon AND advanced >= 5.0 m across obstacle zone
-    success = (alive_np & (dx >= 5.0)).astype(np.float32)
+
+    expected_dx = float(args.cmd_vx * args.horizon * env_cfg.ctrl_dt)
+    dx_thresh = float(args.success_frac * expected_dx)
+    success = (alive_np & (dx >= dx_thresh)).astype(np.float32)
 
     mat = np.zeros((NUM_FAMILIES, NUM_LEVELS), dtype=np.float32)
+    dx_mat = np.zeros((NUM_FAMILIES, NUM_LEVELS), dtype=np.float32)
     for f in range(NUM_FAMILIES):
         for l in range(NUM_LEVELS):
             mask = (fams == f) & (lvls == l)
             mat[f, l] = float(success[mask].mean())
+            dx_mat[f, l] = float(dx[mask].mean())
 
     riser_l8_cm = round(stair_params(7)[0] * 100.0, 1)  # Level 8 = 10.0 cm riser
     report = {
         "run_dir": str(run_dir),
         "algo": algo,
         "episodes_per_lane": args.episodes_per_lane,
+        "cmd_vx_mps": args.cmd_vx,
+        "horizon_s": round(args.horizon * env_cfg.ctrl_dt, 2),
+        "expected_dx_m": round(expected_dx, 2),
+        "success_frac": args.success_frac,
+        "success_dx_threshold_m": round(dx_thresh, 2),
         "families": list(FAMILY_NAMES),
         "success_matrix": [[round(float(v), 4) for v in row] for row in mat],
+        "mean_dx_matrix": [[round(float(v), 2) for v in row] for row in dx_mat],
         "stairs_10cm_level8_riser_cm": riser_l8_cm,
         "stairs_10cm_success_rate": round(float(mat[0, 7]), 4),
         "phase2_stairs_gate_85pct_pass": bool(mat[0, 7] >= 0.85),
