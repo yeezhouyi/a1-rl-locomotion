@@ -92,8 +92,8 @@ class RewardWeights:
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
     stumble: float = -1.5
-    action_rate: float = -0.015
-    action_smoothness_2nd: float = -0.01
+    action_rate: float = -0.15
+    action_smoothness_2nd: float = -0.05
     torques: float = -0.0002
     power: float = -0.001
     dof_pos_limits: float = -1.5
@@ -104,9 +104,9 @@ class RewardWeights:
 
 @dataclass
 class EnvConfig:
-    sim_dt: float = 0.002          # 500 Hz physics (locked: matches C++17 500 Hz PD at zero Warp cost)
-    ctrl_dt: float = 0.02          # 50 Hz policy
-    solver_iterations: int = 12    # Verified via solver_probe.py against CPU MuJoCo iterations=100
+    sim_dt: float = 0.002
+    ctrl_dt: float = 0.02
+    solver_iterations: int = 12
     terrain: str = "flat"
     episode_length: int = 1000
     history_len: int = 6

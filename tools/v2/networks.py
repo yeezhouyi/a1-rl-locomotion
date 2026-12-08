@@ -100,7 +100,6 @@ class GaussianActorCritic(nn.Module):
                 -6.0,
                 2.0,
             )
-            # Reuse stored vae_eps during PPO minibatch updates so ratio == 1.0 before grad step
             eps = jax.random.normal(rng, z_mu.shape) if vae_eps is None else vae_eps
             z = z_mu if deterministic else (z_mu + jp.exp(0.5 * z_logvar) * eps)
 
@@ -118,7 +117,8 @@ class GaussianActorCritic(nn.Module):
 
         mean = MLP((256, 128, 64), out_dim=self.action_dim, out_scale=0.01, name="actor")(actor_in)
         log_std = self.param("log_std", nn.initializers.constant(-0.5), (self.action_dim,))
-        log_std = jp.clip(log_std, -4.0, 0.5)
+        # Cap log_std at -0.5 (sigma <= 0.61, entropy <= 11.0) to prevent upward entropy drift
+        log_std = jp.clip(log_std, -4.0, -0.5)
 
         aux.update(mean=mean, log_std=log_std, value=value)
         return aux
