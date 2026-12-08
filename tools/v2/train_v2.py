@@ -1,4 +1,11 @@
-"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2."""
+"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2.
+
+Supports:
+- Per-env automatic 10-level terrain curriculum promotion (+1 if alive & dx >= 0.8*expected_dx)
+  and demotion (-1 if early fall or dx < 0.4*expected_dx) clipped to [0, 9]
+- Warm-starting Phase 2 from a Phase 1 walking checkpoint via --init-ckpt
+- Logging terrain_level_mean and terrain_level_max on every update
+"""
 import argparse
 import json
 import time
@@ -81,6 +88,7 @@ def train_ppo_family(
     train_cfg: TrainConfig,
     out_dir: Path,
     use_friction_dr: bool,
+    init_ckpt: str = "",
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     export_policy_config_yaml(out_dir / "policy_config.yaml", env_cfg, train_cfg)
@@ -95,14 +103,27 @@ def train_ppo_family(
         mx_batched, mx_in_axes = env.mx, None
         frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
 
-    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None)))
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None, 0)))
     vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes, None)))
 
     def step_with_autoreset(states: EnvState, actions: jp.ndarray, reset_rng: jp.ndarray, progress: jp.ndarray):
         next_states, rewards = vmap_step(states, actions, mx_batched, progress)
         next_obs_clean = next_states.obs_clean
+
+        # Per-env automatic curriculum promotion / demotion on episode termination
+        if env_cfg.terrain == "curriculum":
+            dx = next_states.data.qpos[:, 0] - next_states.spawn_x
+            exp_dx = jp.maximum(next_states.expected_dx, 1.0)
+            survived_full = next_states.step_count >= env_cfg.episode_length
+            promote = survived_full & (dx >= 0.80 * exp_dx)
+            demote = (~survived_full) | (dx < 0.40 * exp_dx)
+            delta_lvl = jp.where(promote, 1, jp.where(demote, -1, 0)).astype(jp.int32)
+            next_levels = jp.clip(next_states.terrain_level + delta_lvl, 0, 9)
+        else:
+            next_levels = next_states.terrain_level
+
         reset_keys = jax.random.split(reset_rng, train_cfg.num_envs)
-        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress)
+        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress, next_levels)
         final_states = _select_autoreset(fresh_states, next_states, next_states.done, train_cfg.num_envs)
         return final_states, rewards, next_states.done, next_obs_clean
 
@@ -112,10 +133,16 @@ def train_ppo_family(
         latent_dim=train_cfg.latent_dim,
         obs_dim=env_cfg.obs_dim,
     )
-    dummy_obs = jp.zeros((1, env_cfg.obs_dim))
-    dummy_hist = jp.zeros((1, env_cfg.obs_dim * env_cfg.history_len))
-    dummy_priv = jp.zeros((1, env_cfg.priv_dim))
-    params = model.init(k_net, dummy_obs, dummy_hist, dummy_priv, k_net)
+    if init_ckpt:
+        params, obs_stats, priv_stats = load_checkpoint_npz(Path(init_ckpt))
+        print(f"[V2] Warm-started from {init_ckpt}", flush=True)
+    else:
+        dummy_obs = jp.zeros((1, env_cfg.obs_dim))
+        dummy_hist = jp.zeros((1, env_cfg.obs_dim * env_cfg.history_len))
+        dummy_priv = jp.zeros((1, env_cfg.priv_dim))
+        params = model.init(k_net, dummy_obs, dummy_hist, dummy_priv, k_net)
+        obs_stats = init_running_stats(env_cfg.obs_dim)
+        priv_stats = init_running_stats(env_cfg.priv_dim)
 
     steps_per_update = train_cfg.num_envs * train_cfg.unroll_length
     num_updates = max(1, train_cfg.total_steps // steps_per_update)
@@ -132,9 +159,10 @@ def train_ppo_family(
     )
     opt_state = optimizer.init(params)
 
-    obs_stats = init_running_stats(env_cfg.obs_dim)
-    priv_stats = init_running_stats(env_cfg.priv_dim)
-    env_state = vmap_reset(jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0))
+    init_levels = jp.zeros((train_cfg.num_envs,), dtype=jp.int32)
+    env_state = vmap_reset(
+        jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0), init_levels
+    )
 
     def make_update_step(stop_est_grad: bool):
         @jax.jit
@@ -293,13 +321,16 @@ def train_ppo_family(
             train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
             train_info["action_delta"] = jp.mean(step_metrics["action_delta"])
             train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
+            train_info["terrain_level_mean"] = jp.mean(env_state.terrain_level.astype(jp.float32))
+            train_info["terrain_level_max"] = jp.max(env_state.terrain_level.astype(jp.float32))
             return params, opt_state, env_state, obs_stats_new, priv_stats_new, rng, train_info
 
         return _update
 
     update_stop_grad = make_update_step(stop_est_grad=True)
     update_full_grad = make_update_step(stop_est_grad=False)
-    stop_grad_cutoff = int(num_updates * train_cfg.est_stop_grad_frac)
+    # Skip stop-grad warmup when warm-starting from an already-trained estimator
+    stop_grad_cutoff = 0 if init_ckpt else int(num_updates * train_cfg.est_stop_grad_frac)
 
     t0 = time.perf_counter()
     t_steady = None
@@ -467,6 +498,7 @@ def main():
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
     ap.add_argument("--no-friction-dr", action="store_true")
+    ap.add_argument("--init-ckpt", default="", help="Optional Phase 1 latest.npz for warm-start")
     ap.add_argument("--teacher-ckpt", default="")
     args = ap.parse_args()
 
@@ -490,7 +522,7 @@ def main():
             ap.error("--teacher-ckpt is required for --algo rma_student")
         train_rma_student(env_cfg, train_cfg, Path(args.teacher_ckpt), out_dir, not args.no_friction_dr)
     else:
-        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr)
+        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr, init_ckpt=args.init_ckpt)
 
 
 if __name__ == "__main__":
