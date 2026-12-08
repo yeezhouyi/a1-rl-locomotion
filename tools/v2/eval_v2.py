@@ -1,4 +1,4 @@
-"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2 checkpoints."""
+"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2 checkpoints (with joint gate)."""
 import argparse
 import json
 from pathlib import Path
@@ -22,11 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ASSETS = ROOT / "assets" / "unitree_a1"
 
 OOD_SCENARIOS = {
-    "nominal":       dict(friction=0.80, payload=0.0, push_mag=0.0),
-    "slippery_0.25": dict(friction=0.25, payload=0.0, push_mag=0.0),
-    "high_fric_1.25": dict(friction=1.25, payload=0.0, push_mag=0.0),
-    "heavy_payload": dict(friction=0.70, payload=1.5, push_mag=0.0),
-    "push_1.0ms":    dict(friction=0.70, payload=0.0, push_mag=1.0),
+    "nominal":        dict(friction=0.80, payload=0.0, push_mag=0.0, max_adlt=0.35),
+    "slippery_0.25":  dict(friction=0.25, payload=0.0, push_mag=0.0, max_adlt=0.50),
+    "high_fric_1.25": dict(friction=1.25, payload=0.0, push_mag=0.0, max_adlt=0.35),
+    "heavy_payload":  dict(friction=0.70, payload=1.5, push_mag=0.0, max_adlt=0.40),
+    "push_1.0ms":     dict(friction=0.70, payload=0.0, push_mag=1.0, max_adlt=0.45),
 }
 
 
@@ -60,6 +60,7 @@ def evaluate_scenario(
     friction: float,
     payload: float,
     push_mag: float,
+    max_adlt: float,
     seed: int,
 ) -> Dict:
     env = A1V2Env(DEFAULT_ASSETS, cfg, num_envs=num_episodes, friction_override=friction)
@@ -130,7 +131,16 @@ def evaluate_scenario(
         ve = np.asarray(trace["vel_est_abs"])
         vel_est_mae = float((ve.mean(axis=-1) * mask).sum() / mask_sum)
 
+    # Joint gate prevents degenerate "standing still" policies from false-passing
+    gate_pass = bool(
+        survival_rate >= 0.90
+        and lin_vel_rmse <= 0.25
+        and cot <= 1.50
+        and mean_action_delta <= max_adlt
+    )
+
     return {
+        "gate_pass": gate_pass,
         "survival_rate": round(survival_rate, 4),
         "lin_vel_rmse_mps": round(lin_vel_rmse, 4),
         "yaw_rmse_radps": round(yaw_rmse, 4),
@@ -157,10 +167,15 @@ def main():
     pcfg = yaml.safe_load((run_dir / "policy_config.yaml").read_text(encoding="utf-8"))
     params, obs_stats, priv_stats = load_checkpoint_npz(run_dir / "latest.npz")
 
-    env_cfg = EnvConfig(sim_dt=float(pcfg["sim_dt"]), impl=args.impl)
+    env_cfg = EnvConfig(
+        sim_dt=float(pcfg["sim_dt"]),
+        kp=float(pcfg.get("kp", 35.0)),
+        kd=float(pcfg.get("kd", 1.2)),
+        impl=args.impl,
+    )
     env_cfg.dr.enabled = False
 
-    results = {"algo": pcfg["algo"], "run_dir": str(run_dir), "scenarios": {}}
+    results = {"algo": pcfg["algo"], "run_dir": str(run_dir), "kp": env_cfg.kp, "kd": env_cfg.kd, "scenarios": {}}
     for name, sc in OOD_SCENARIOS.items():
         results["scenarios"][name] = evaluate_scenario(
             algo=pcfg["algo"],
@@ -174,6 +189,7 @@ def main():
             friction=sc["friction"],
             payload=sc["payload"],
             push_mag=sc["push_mag"],
+            max_adlt=sc["max_adlt"],
             seed=args.seed,
         )
 

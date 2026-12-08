@@ -92,8 +92,8 @@ class RewardWeights:
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
     stumble: float = -1.5
-    action_rate: float = -0.15
-    action_smoothness_2nd: float = -0.05
+    action_rate: float = -0.20
+    action_smoothness_2nd: float = -0.08
     torques: float = -0.0002
     power: float = -0.001
     dof_pos_limits: float = -1.5
@@ -117,8 +117,9 @@ class EnvConfig:
     scan_ny: int = 5
     scan_dx: float = 0.12
     scan_dy: float = 0.10
-    kp: float = 30.0
-    kd: float = 0.8
+    # Critically balanced explicit PD (Kp/Kd = 29.2, zero hidden XML damping)
+    kp: float = 35.0
+    kd: float = 1.2
     torque_limit: float = 33.5
     action_scale: float = 0.5
     cmd_vx_range: Tuple[float, float] = (-0.6, 1.2)

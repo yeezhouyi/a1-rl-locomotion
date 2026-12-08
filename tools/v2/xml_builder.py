@@ -2,9 +2,8 @@
 
 Key V2 Sim2Sim alignment choices:
 1. Converts <position> actuators to torque <motor> actuators ([-33.5, 33.5] Nm)
-   while preserving a1.xml's physical passive joint damping (2.0 thigh/calf, 1.0 hip)
-   and zeroing frictionloss for clean Warp solving. Both MJX training and Phase 3
-   C++17 MuJoCo load this exact XML and run explicit PD (Kp=30, Kd=0.8).
+   with zero implicit joint damping/frictionloss so 100% of Kp/Kd lives in the
+   explicit PD law shared verbatim by MJX training and deploy_cpp (via policy_config.yaml).
 2. Sets margin="0" on ALL geoms (including <default>) for Warp MULTICCD stability.
 3. Supports exporting a standalone Sim2Sim XML + assets bundle for deploy_cpp.
 """
@@ -45,9 +44,10 @@ def build_a1_v2_xml(
         impratio=str(impratio),
     )
 
-    # Preserve physical passive joint damping from a1.xml (2.0 thigh/calf, 1.0 hip);
-    # only zero frictionloss for clean Warp/CPU parity.
+    # Zero implicit damping/frictionloss so 100% of PD damping is controlled
+    # explicitly via policy_config.yaml (Kp/Kd) in both MJX and C++17.
     for joint in root.findall(".//default//joint"):
+        joint.set("damping", "0.0")
         joint.set("frictionloss", "0.0")
 
     old_act = root.find("actuator")
