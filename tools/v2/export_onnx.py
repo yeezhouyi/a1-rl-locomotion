@@ -1,5 +1,9 @@
 """Phase 3: Export Flax/JAX V2 .npz -> PyTorch mirror -> ONNX (opset 17)
 + paired policy_config.yaml + paired a1_sim2sim.xml (+ mesh assets) for deploy_cpp.
+
+Verifies 3-way numerical parity (JAX/Flax <-> PyTorch <-> ONNX Runtime < 1e-5)
+across 1,000 random observations when JAX/Flax are available (and PyTorch <-> ORT
+when run in a PyTorch-only venv).
 """
 import argparse
 import json
@@ -92,6 +96,43 @@ def build_torch_policy(npz_path: Path, pcfg: dict):
     return A1V2OnnxPolicy().eval()
 
 
+def run_jax_reference(npz_path: Path, pcfg: dict, test_x: np.ndarray):
+    """Run original Flax/JAX forward pass on test_x for 3-way JAX <-> Torch <-> ORT parity."""
+    import jax
+    import jax.numpy as jp
+    from tools.v2.networks import GaussianActorCritic, RMAStudentAdapter, load_checkpoint_npz, normalize_obs
+
+    params, obs_stats, _ = load_checkpoint_npz(npz_path)
+    algo = pcfg["algo"]
+    obs_dim = int(pcfg["obs_dim"])
+    hist_len = int(pcfg["history_len"])
+    latent_dim = int(pcfg["latent_dim"])
+
+    h_frames = jp.asarray(test_x).reshape(-1, hist_len, obs_dim)
+    h_norm = normalize_obs(h_frames, obs_stats)
+    o_t = h_norm[:, -1, :]
+    h_flat = h_norm.reshape(-1, hist_len * obs_dim)
+    dummy_priv = jp.zeros((test_x.shape[0], 108), dtype=jp.float32)
+
+    if algo == "rma_student":
+        adapter = RMAStudentAdapter(latent_dim=latent_dim)
+        z_hat = adapter.apply({"params": {"adapter": params["params"]["adapter"]}}, h_flat)
+        x = jp.concatenate([o_t, z_hat], axis=-1)
+        for layer_name in ("Dense_0", "Dense_1", "Dense_2"):
+            w = params["params"]["actor"][layer_name]["kernel"]
+            b = params["params"]["actor"][layer_name]["bias"]
+            x = jax.nn.elu(x @ w + b)
+        act = jp.clip(x @ params["params"]["actor"]["Dense_3"]["kernel"] + params["params"]["actor"]["Dense_3"]["bias"], -1.0, 1.0)
+        vel = jp.zeros((test_x.shape[0], 3), dtype=jp.float32)
+        return np.asarray(act), np.asarray(vel)
+
+    model = GaussianActorCritic(algo=algo, latent_dim=latent_dim, obs_dim=obs_dim)
+    out = model.apply(params, o_t, h_flat, dummy_priv, jax.random.PRNGKey(0), deterministic=True)
+    act = jp.clip(out["mean"], -1.0, 1.0)
+    vel = out.get("v_hat", jp.zeros((test_x.shape[0], 3), dtype=jp.float32))
+    return np.asarray(act), np.asarray(vel)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
@@ -122,7 +163,6 @@ def main():
         do_constant_folding=True,
     )
 
-    # Write paired policy_config.yaml and paired a1_sim2sim.xml (+ mesh assets)
     (out_onnx.parent / "policy_config.yaml").write_text(
         (run_dir / "policy_config.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
@@ -139,15 +179,37 @@ def main():
     test_x = rng.normal(0.0, 0.5, size=(args.samples, flat_dim)).astype(np.float32)
 
     sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
-    max_act_err = 0.0
-    max_vel_err = 0.0
+    pt_acts, pt_vels, ort_acts, ort_vels = [], [], [], []
     with torch.inference_mode():
         for i in range(args.samples):
             xi = test_x[i : i + 1]
-            pt_act, pt_vel = model(torch.from_numpy(xi))
-            ort_act, ort_vel = sess.run(None, {"obs_hist": xi})
-            max_act_err = max(max_act_err, float(np.max(np.abs(pt_act.numpy() - ort_act))))
-            max_vel_err = max(max_vel_err, float(np.max(np.abs(pt_vel.numpy() - ort_vel))))
+            pa, pv = model(torch.from_numpy(xi))
+            oa, ov = sess.run(None, {"obs_hist": xi})
+            pt_acts.append(pa.numpy())
+            pt_vels.append(pv.numpy())
+            ort_acts.append(oa)
+            ort_vels.append(ov)
+
+    pt_act_arr = np.concatenate(pt_acts, axis=0)
+    pt_vel_arr = np.concatenate(pt_vels, axis=0)
+    ort_act_arr = np.concatenate(ort_acts, axis=0)
+    ort_vel_arr = np.concatenate(ort_vels, axis=0)
+
+    pt_ort_act = float(np.max(np.abs(pt_act_arr - ort_act_arr)))
+    pt_ort_vel = float(np.max(np.abs(pt_vel_arr - ort_vel_arr)))
+
+    jax_ort_act = None
+    jax_ort_vel = None
+    try:
+        jax_act_arr, jax_vel_arr = run_jax_reference(npz_path, pcfg, test_x)
+        jax_ort_act = float(np.max(np.abs(jax_act_arr - ort_act_arr)))
+        jax_ort_vel = float(np.max(np.abs(jax_vel_arr - ort_vel_arr)))
+    except ImportError:
+        pass
+
+    passed = (pt_ort_act < 1e-5 and pt_ort_vel < 1e-5) and (
+        jax_ort_act is None or (jax_ort_act < 1e-5 and jax_ort_vel < 1e-5)
+    )
 
     report = {
         "onnx_path": str(out_onnx),
@@ -155,13 +217,15 @@ def main():
         "algo": pcfg["algo"],
         "sim_dt": float(pcfg.get("sim_dt", 0.002)),
         "samples": args.samples,
-        "max_action_abs_err": max_act_err,
-        "max_vel_est_abs_err": max_vel_err,
-        "passed_1e5": bool(max_act_err < 1e-5 and max_vel_err < 1e-5),
+        "pt_vs_ort_max_act_err": pt_ort_act,
+        "pt_vs_ort_max_vel_err": pt_ort_vel,
+        "jax_vs_ort_max_act_err": jax_ort_act,
+        "jax_vs_ort_max_vel_err": jax_ort_vel,
+        "passed_1e5": bool(passed),
     }
     print(json.dumps(report, indent=2))
-    if not report["passed_1e5"]:
-        raise RuntimeError(f"ONNX parity check failed: {report}")
+    if not passed:
+        raise RuntimeError(f"ONNX 3-way parity check failed: {report}")
 
 
 if __name__ == "__main__":
