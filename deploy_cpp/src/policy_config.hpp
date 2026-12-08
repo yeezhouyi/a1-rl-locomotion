@@ -9,8 +9,8 @@
 
 namespace a1v2 {
 
-// Explicit joint index mapping from policy order to MuJoCo XML order.
-// Verified at startup against mj_name2id(m, mjOBJ_JOINT, joint_names[i]).
+// Default joint index mapping from policy order to MuJoCo XML order.
+// main.cpp dynamically resolves actuator indices via mj_name2id + actuator_trnid.
 constexpr std::array<int, 12> kSimToMujocoOrder = {
     0, 1, 2,   // FR: hip, thigh, calf
     3, 4, 5,   // FL: hip, thigh, calf
@@ -61,22 +61,60 @@ inline std::string Trim(const std::string& s) {
   return s.substr(first, last - first + 1);
 }
 
+inline std::string StripInlineComment(const std::string& s) {
+  bool in_single = false;
+  bool in_double = false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\'' && !in_double) in_single = !in_single;
+    else if (s[i] == '"' && !in_single) in_double = !in_double;
+    else if (s[i] == '#' && !in_single && !in_double) {
+      return s.substr(0, i);
+    }
+  }
+  return s;
+}
+
+inline std::string Unquote(const std::string& s) {
+  if (s.size() >= 2 &&
+      ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+    return s.substr(1, s.size() - 2);
+  }
+  return s;
+}
+
+inline std::vector<std::string> ParseFlowList(const std::string& val) {
+  std::vector<std::string> out;
+  if (val.size() < 2 || val.front() != '[' || val.back() != ']') return out;
+  std::stringstream ss(val.substr(1, val.size() - 2));
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    const std::string t = Unquote(Trim(item));
+    if (!t.empty()) out.push_back(t);
+  }
+  return out;
+}
+
 inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
   std::ifstream in(path);
   if (!in.is_open()) {
     throw std::runtime_error("Failed to open policy_config.yaml: " + path);
   }
   PolicyConfig cfg;
-  std::string line;
+  std::string raw_line;
+  std::string current_section;
+  int section_indent = -1;
   std::string current_list;
   int list_idx = 0;
 
-  while (std::getline(in, line)) {
-    const std::string t = Trim(line);
-    if (t.empty() || t[0] == '#') continue;
+  while (std::getline(in, raw_line)) {
+    const std::string no_comment = StripInlineComment(raw_line);
+    const std::string t = Trim(no_comment);
+    if (t.empty()) continue;
+
+    const int indent = static_cast<int>(no_comment.find_first_not_of(" \t"));
 
     if (t.rfind("- ", 0) == 0) {
-      std::string val = Trim(t.substr(2));
+      const std::string val = Unquote(Trim(t.substr(2)));
       if (list_idx < 12) {
         if (current_list == "joint_names") cfg.joint_names[list_idx] = val;
         else if (current_list == "default_dof_pos") cfg.default_dof_pos[list_idx] = std::stof(val);
@@ -90,32 +128,53 @@ inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
     const auto colon = t.find(':');
     if (colon == std::string::npos) continue;
     const std::string key = Trim(t.substr(0, colon));
-    const std::string val = Trim(t.substr(colon + 1));
+    const std::string val = Unquote(Trim(t.substr(colon + 1)));
+
+    if (indent <= section_indent) {
+      current_section.clear();
+      section_indent = -1;
+    }
 
     if (val.empty()) {
+      current_section = key;
+      section_indent = indent;
       current_list = key;
       list_idx = 0;
       continue;
     }
     current_list.clear();
 
-    if (key == "obs_dim") cfg.obs_dim = std::stoi(val);
-    else if (key == "history_len") cfg.history_len = std::stoi(val);
-    else if (key == "action_dim") cfg.action_dim = std::stoi(val);
-    else if (key == "ctrl_dt") cfg.ctrl_dt = std::stof(val);
-    else if (key == "sim_dt") cfg.sim_dt = std::stof(val);
-    else if (key == "kp") cfg.kp = std::stof(val);
-    else if (key == "kd") cfg.kd = std::stof(val);
-    else if (key == "torque_limit") cfg.torque_limit = std::stof(val);
-    else if (key == "action_scale") cfg.action_scale = std::stof(val);
-    else if (key == "ang_vel") cfg.scale_ang_vel = std::stof(val);
-    else if (key == "gravity") cfg.scale_gravity = std::stof(val);
-    else if (key == "cmd_lin_vel") cfg.scale_cmd_lin_vel = std::stof(val);
-    else if (key == "cmd_ang_vel") cfg.scale_cmd_ang_vel = std::stof(val);
-    else if (key == "dof_pos") cfg.scale_dof_pos = std::stof(val);
-    else if (key == "dof_vel") cfg.scale_dof_vel = std::stof(val);
-    else if (key == "action") cfg.scale_action = std::stof(val);
-    else if (key == "obs_clip") cfg.obs_clip = std::stof(val);
+    if (val.front() == '[' && val.back() == ']') {
+      const auto items = ParseFlowList(val);
+      const size_t n = std::min<size_t>(items.size(), 12);
+      for (size_t i = 0; i < n; ++i) {
+        if (key == "joint_names") cfg.joint_names[i] = items[i];
+        else if (key == "default_dof_pos") cfg.default_dof_pos[i] = std::stof(items[i]);
+        else if (key == "dof_pos_lower") cfg.dof_pos_lower[i] = std::stof(items[i]);
+        else if (key == "dof_pos_upper") cfg.dof_pos_upper[i] = std::stof(items[i]);
+      }
+      continue;
+    }
+
+    const std::string full_key = current_section.empty() ? key : (current_section + "." + key);
+
+    if (full_key == "obs_dim") cfg.obs_dim = std::stoi(val);
+    else if (full_key == "history_len") cfg.history_len = std::stoi(val);
+    else if (full_key == "action_dim") cfg.action_dim = std::stoi(val);
+    else if (full_key == "ctrl_dt") cfg.ctrl_dt = std::stof(val);
+    else if (full_key == "sim_dt") cfg.sim_dt = std::stof(val);
+    else if (full_key == "kp") cfg.kp = std::stof(val);
+    else if (full_key == "kd") cfg.kd = std::stof(val);
+    else if (full_key == "torque_limit") cfg.torque_limit = std::stof(val);
+    else if (full_key == "action_scale") cfg.action_scale = std::stof(val);
+    else if (full_key == "obs_scales.ang_vel") cfg.scale_ang_vel = std::stof(val);
+    else if (full_key == "obs_scales.gravity") cfg.scale_gravity = std::stof(val);
+    else if (full_key == "obs_scales.cmd_lin_vel") cfg.scale_cmd_lin_vel = std::stof(val);
+    else if (full_key == "obs_scales.cmd_ang_vel") cfg.scale_cmd_ang_vel = std::stof(val);
+    else if (full_key == "obs_scales.dof_pos") cfg.scale_dof_pos = std::stof(val);
+    else if (full_key == "obs_scales.dof_vel") cfg.scale_dof_vel = std::stof(val);
+    else if (full_key == "obs_scales.action") cfg.scale_action = std::stof(val);
+    else if (full_key == "obs_scales.obs_clip") cfg.obs_clip = std::stof(val);
   }
   return cfg;
 }

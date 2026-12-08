@@ -1,0 +1,16 @@
+# Unitree A1 V2 GPU training, ONNX export, and Sim2Sim rendering stack
+# Verified on RTX 4060 Laptop (WSL2 Ubuntu 24.04) and Google Colab NVIDIA L4 / T4
+jax[cuda12]==0.8.2
+flax==0.12.6
+optax==0.2.9
+mujoco==3.15.0
+mujoco-mjx==3.15.0
+warp-lang==1.18.0
+pyyaml>=6.0.1
+numpy>=1.26,<3.0
+matplotlib>=3.8
+pillow>=10.0
+onnx>=1.16
+onnxruntime>=1.20
+onnxscript>=0.1
+torch>=2.4
