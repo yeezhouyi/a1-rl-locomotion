@@ -1,8 +1,9 @@
 """End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2.
 
 Supports:
-- Per-env automatic 10-level terrain curriculum promotion (+1 if alive & dx >= 0.8*expected_dx)
-  and demotion (-1 if early fall or dx < 0.4*expected_dx) clipped to [0, 9]
+- Per-env automatic 10-level terrain curriculum promotion (+1 if alive & dx >= 0.50*expected_dx,
+  matching legged_gym) and demotion (-1 if early fall or dx < 0.30*expected_dx) clipped to [0, 9]
+- Auto episode_length=600 on curriculum terrain (+67% promotion frequency, aligned with eval_terrain_v2)
 - Warm-starting Phase 2 from a Phase 1 walking checkpoint via --init-ckpt
 - Logging terrain_level_mean and terrain_level_max on every update
 """
@@ -110,13 +111,13 @@ def train_ppo_family(
         next_states, rewards = vmap_step(states, actions, mx_batched, progress)
         next_obs_clean = next_states.obs_clean
 
-        # Per-env automatic curriculum promotion / demotion on episode termination
+        # Per-env automatic curriculum promotion / demotion (legged_gym 50% / 30% thresholds)
         if env_cfg.terrain == "curriculum":
             dx = next_states.data.qpos[:, 0] - next_states.spawn_x
             exp_dx = jp.maximum(next_states.expected_dx, 1.0)
             survived_full = next_states.step_count >= env_cfg.episode_length
-            promote = survived_full & (dx >= 0.80 * exp_dx)
-            demote = (~survived_full) | (dx < 0.40 * exp_dx)
+            promote = survived_full & (dx >= 0.50 * exp_dx)
+            demote = (~survived_full) | (dx < 0.30 * exp_dx)
             delta_lvl = jp.where(promote, 1, jp.where(demote, -1, 0)).astype(jp.int32)
             next_levels = jp.clip(next_states.terrain_level + delta_lvl, 0, 9)
         else:
@@ -329,15 +330,14 @@ def train_ppo_family(
 
     update_stop_grad = make_update_step(stop_est_grad=True)
     update_full_grad = make_update_step(stop_est_grad=False)
-    # Skip stop-grad warmup when warm-starting from an already-trained estimator
     stop_grad_cutoff = 0 if init_ckpt else int(num_updates * train_cfg.est_stop_grad_frac)
 
     t0 = time.perf_counter()
     t_steady = None
     progress_path = out_dir / "progress.jsonl"
-    print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} H={env_cfg.history_len} "
-          f"envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} iters={env_cfg.solver_iterations} "
-          f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
+    print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} ep_len={env_cfg.episode_length} "
+          f"H={env_cfg.history_len} envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} "
+          f"iters={env_cfg.solver_iterations} updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
         progress = jp.float32((u - 1) / max(1, num_updates - 1))
@@ -492,6 +492,7 @@ def main():
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=30_000_000)
     ap.add_argument("--sim-dt", type=float, default=0.002)
+    ap.add_argument("--episode-length", type=int, default=0, help="0 = auto (600 on curriculum, 1000 on flat)")
     ap.add_argument("--history-len", type=int, default=6)
     ap.add_argument("--solver-iterations", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
@@ -502,8 +503,11 @@ def main():
     ap.add_argument("--teacher-ckpt", default="")
     args = ap.parse_args()
 
+    ep_len = args.episode_length if args.episode_length > 0 else (600 if args.terrain == "curriculum" else 1000)
+
     env_cfg = EnvConfig(
         sim_dt=args.sim_dt,
+        episode_length=ep_len,
         history_len=args.history_len,
         solver_iterations=args.solver_iterations,
         terrain=args.terrain,
