@@ -171,7 +171,11 @@ def main():
         DEFAULT_ASSETS,
         out_onnx.parent,
         sim_dt=float(pcfg.get("sim_dt", 0.002)),
-        terrain=str(pcfg.get("terrain", "flat")),
+        # The deployment target is ALWAYS flat ground: main.cpp spawns the robot
+        # at (0, 0, 0.28) and drives it straight ahead, so a curriculum terrain
+        # (311 box geoms) would spawn it inside a lane and wedge it after ~5.5 m.
+        # Training terrain must not leak into the deploy XML.
+        terrain="flat",
         iterations=100,
     )
 
