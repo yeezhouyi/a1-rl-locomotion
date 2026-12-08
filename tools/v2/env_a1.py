@@ -5,7 +5,8 @@ Features:
 - 108D privileged Critic observation s_t (o_t + v_gt + 4 contacts + 8 DR + 3 push + 9x5 height scan)
 - Explicit PD torque control on <motor> actuators matching Phase 3 C++17 deployment
 - Full Domain Randomization (friction, payload/CoM wrench, Kp/Kd/torque scale, 0-1 step delay, pushes)
-- Blind-walking reward suite + flat or 10-level box-geom terrain curriculum support
+- Command curriculum + tracking_sigma annealing (0.35 -> 0.15) to eliminate the standing-still basin
+- Flat or 10-level box-geom terrain curriculum support
 """
 from pathlib import Path
 from typing import Callable, Dict, NamedTuple, Optional, Tuple
@@ -83,7 +84,12 @@ class A1V2Env:
         else:
             self.ground_height_fn = lambda x, y: jp.zeros_like(x)
 
-        xml_str, assets = build_a1_v2_xml(asset_root, sim_dt=cfg.sim_dt, terrain=terrain)
+        xml_str, assets = build_a1_v2_xml(
+            asset_root,
+            sim_dt=cfg.sim_dt,
+            terrain=terrain,
+            iterations=cfg.solver_iterations,
+        )
         self.mj_model = mujoco.MjModel.from_xml_string(xml_str, assets=assets)
         if friction_override is not None:
             self.mj_model.geom_friction[:, 0] = friction_override
@@ -145,12 +151,20 @@ class A1V2Env:
         in_axes = in_axes.replace(geom_friction=0)
         return mx_batched, in_axes, frictions
 
-    def _sample_command(self, rng: jp.ndarray) -> jp.ndarray:
+    def _sample_command(self, rng: jp.ndarray, progress: jp.ndarray) -> jp.ndarray:
+        """Command curriculum: 0..30% gentle forward walk [0.15, 0.45], 30..70% ramp to full range."""
+        ramp = jp.clip((progress - 0.30) / 0.40, 0.0, 1.0)
+        vx_lo = 0.15 + ramp * (self.cfg.cmd_vx_range[0] - 0.15)
+        vx_hi = 0.45 + ramp * (self.cfg.cmd_vx_range[1] - 0.45)
+        vy_max = 0.10 + ramp * (self.cfg.cmd_vy_range[1] - 0.10)
+        wz_max = 0.20 + ramp * (self.cfg.cmd_wz_range[1] - 0.20)
+        stop_prob = ramp * self.cfg.cmd_stop_prob
+
         k1, k2, k3, k4 = jax.random.split(rng, 4)
-        vx = jax.random.uniform(k1, (), minval=self.cfg.cmd_vx_range[0], maxval=self.cfg.cmd_vx_range[1])
-        vy = jax.random.uniform(k2, (), minval=self.cfg.cmd_vy_range[0], maxval=self.cfg.cmd_vy_range[1])
-        wz = jax.random.uniform(k3, (), minval=self.cfg.cmd_wz_range[0], maxval=self.cfg.cmd_wz_range[1])
-        is_stop = jax.random.bernoulli(k4, self.cfg.cmd_stop_prob)
+        vx = jax.random.uniform(k1, (), minval=vx_lo, maxval=vx_hi)
+        vy = jax.random.uniform(k2, (), minval=-vy_max, maxval=vy_max)
+        wz = jax.random.uniform(k3, (), minval=-wz_max, maxval=wz_max)
+        is_stop = jax.random.bernoulli(k4, stop_prob)
         cmd = jp.array([vx, vy, wz], dtype=jp.float32)
         return jp.where(is_stop, jp.zeros(3, dtype=jp.float32), cmd)
 
@@ -240,6 +254,7 @@ class A1V2Env:
         rng: jp.ndarray,
         mx: Optional[mjx.Model] = None,
         friction_val: Optional[jp.ndarray] = None,
+        progress: jp.ndarray = jp.float32(1.0),
     ) -> EnvState:
         mx = self.mx if mx is None else mx
         mu = jp.float32(0.8) if friction_val is None else jp.float32(friction_val)
@@ -270,7 +285,7 @@ class A1V2Env:
         data = self._data_template.replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
         data = mjx.forward(mx, data)
 
-        cmd = self._sample_command(k_cmd)
+        cmd = self._sample_command(k_cmd, progress)
         if self.terrain == "curriculum":
             cmd = cmd.at[0].set(jp.clip(jp.abs(cmd[0]), 0.35, 1.0))
             cmd = cmd.at[1].set(jp.clip(cmd[1], -0.1, 0.1))
@@ -327,6 +342,7 @@ class A1V2Env:
         state: EnvState,
         action: jp.ndarray,
         mx: Optional[mjx.Model] = None,
+        progress: jp.ndarray = jp.float32(1.0),
     ) -> Tuple[EnvState, jp.ndarray]:
         mx = self.mx if mx is None else mx
         action = jp.clip(action, -1.0, 1.0)
@@ -351,6 +367,7 @@ class A1V2Env:
         do_push = (
             self.cfg.dr.enabled
             & self.cfg.dr.push_enabled
+            & (progress >= 0.25)  # Defer pushes until basic locomotion forms
             & (state.step_count >= state.next_push_step)
         )
         angle = jax.random.uniform(k_push_dir, (), minval=-jp.pi, maxval=jp.pi)
@@ -386,7 +403,7 @@ class A1V2Env:
 
         step_count = state.step_count + 1
         resample = (step_count % self.cfg.cmd_resample_steps) == 0
-        new_cmd = self._sample_command(k_cmd)
+        new_cmd = self._sample_command(k_cmd, progress)
         if self.terrain == "curriculum":
             new_cmd = new_cmd.at[0].set(jp.clip(jp.abs(new_cmd[0]), 0.35, 1.0))
             new_cmd = new_cmd.at[1].set(jp.clip(new_cmd[1], -0.1, 0.1))
@@ -398,15 +415,17 @@ class A1V2Env:
         )
         obs_hist = jp.concatenate([state.obs_hist[1:], obs[None, :]], axis=0)
 
+        # ---- Reward with tracking_sigma annealing (0.35 -> 0.15 over first 50% training) ----
         rw = self.cfg.rewards
+        sigma = 0.35 - (0.35 - rw.tracking_sigma) * jp.clip(progress / 0.50, 0.0, 1.0)
         quat = data.qpos[3:7]
         g_b = quat_rotate_inv(quat, jp.array([0.0, 0.0, -1.0], dtype=jp.float32))
         omega_b = data.qvel[3:6]
 
         lin_vel_err_sq = jp.sum(jp.square(cmd[:2] - v_gt[:2]))
         yaw_err_sq = jp.square(cmd[2] - omega_b[2])
-        r_lin = jp.exp(-lin_vel_err_sq / rw.tracking_sigma)
-        r_ang = jp.exp(-yaw_err_sq / rw.tracking_sigma)
+        r_lin = jp.exp(-lin_vel_err_sq / sigma)
+        r_ang = jp.exp(-yaw_err_sq / sigma)
 
         r_lin_z = jp.square(v_gt[2])
         r_ang_xy = jp.sum(jp.square(omega_b[:2]))

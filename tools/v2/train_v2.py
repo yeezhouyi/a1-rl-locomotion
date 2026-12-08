@@ -40,7 +40,7 @@ class Transition(NamedTuple):
     done: jp.ndarray
     v_gt: jp.ndarray
     next_obs_gt: jp.ndarray
-    vae_eps: jp.ndarray  # Stored rollout noise so PPO ratio == 1.0 before gradient step
+    vae_eps: jp.ndarray
 
 
 def compute_gae(rewards, values, dones, last_val, gamma: float, gae_lambda: float):
@@ -67,7 +67,6 @@ def _norm_hist(obs_hist: jp.ndarray, obs_stats: RunningStats) -> jp.ndarray:
 
 
 def _select_autoreset(fresh_states: EnvState, next_states: EnvState, done_mask: jp.ndarray, num_envs: int) -> EnvState:
-    """Safely select reset vs stepped leaves (guards 0-dim and empty userdata=(0,) leaves)."""
     def _select(fresh, curr):
         if fresh.ndim == 0 or fresh.shape[0] != num_envs:
             return curr
@@ -96,14 +95,14 @@ def train_ppo_family(
         mx_batched, mx_in_axes = env.mx, None
         frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
 
-    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0)))
-    vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes)))
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None)))
+    vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes, None)))
 
-    def step_with_autoreset(states: EnvState, actions: jp.ndarray, reset_rng: jp.ndarray):
-        next_states, rewards = vmap_step(states, actions, mx_batched)
+    def step_with_autoreset(states: EnvState, actions: jp.ndarray, reset_rng: jp.ndarray, progress: jp.ndarray):
+        next_states, rewards = vmap_step(states, actions, mx_batched, progress)
         next_obs_clean = next_states.obs_clean
         reset_keys = jax.random.split(reset_rng, train_cfg.num_envs)
-        fresh_states = vmap_reset(reset_keys, mx_batched, frictions)
+        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress)
         final_states = _select_autoreset(fresh_states, next_states, next_states.done, train_cfg.num_envs)
         return final_states, rewards, next_states.done, next_obs_clean
 
@@ -135,11 +134,11 @@ def train_ppo_family(
 
     obs_stats = init_running_stats(env_cfg.obs_dim)
     priv_stats = init_running_stats(env_cfg.priv_dim)
-    env_state = vmap_reset(jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions)
+    env_state = vmap_reset(jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0))
 
     def make_update_step(stop_est_grad: bool):
         @jax.jit
-        def _update(params, opt_state, env_state, obs_stats, priv_stats, rng):
+        def _update(params, opt_state, env_state, obs_stats, priv_stats, rng, progress):
             def _rollout_step(carry, _):
                 st, r = carry
                 r, k_act, k_vae, k_rst_step = jax.random.split(r, 4)
@@ -155,7 +154,7 @@ def train_ppo_family(
                 action = out["mean"] + std * jax.random.normal(k_act, out["mean"].shape)
                 log_prob = gaussian_log_prob(action, out["mean"], out["log_std"])
 
-                next_st, reward, done, next_obs_clean = step_with_autoreset(st, action, k_rst_step)
+                next_st, reward, done, next_obs_clean = step_with_autoreset(st, action, k_rst_step, progress)
                 next_o_n = normalize_obs(next_obs_clean, obs_stats)
 
                 trans = Transition(
@@ -203,8 +202,10 @@ def train_ppo_family(
             flat_adv = adv.reshape((batch_size,))
             flat_ret = returns.reshape((batch_size,))
 
+            # Anneal ent_coef 0.01 -> 0.002 after first 20% to sharpen late-stage gait
+            ent_coef = jp.where(progress < 0.20, train_cfg.ent_coef, 0.002)
+
             def _loss_fn(p, mb_tr, mb_adv, mb_ret, k_mb):
-                # Reuse stored rollout vae_eps so PPO importance ratio is uncorrupted
                 out = model.apply(
                     p,
                     mb_tr.obs,
@@ -248,7 +249,7 @@ def train_ppo_family(
                     + train_cfg.est_rec_coef * rec_loss
                     + train_cfg.est_kl_coef * vae_kl
                 )
-                total = pg_loss + train_cfg.vf_coef * vf_loss - train_cfg.ent_coef * ent + est_loss
+                total = pg_loss + train_cfg.vf_coef * vf_loss - ent_coef * ent + est_loss
                 aux_info = {
                     "pg_loss": pg_loss,
                     "vf_loss": vf_loss,
@@ -309,9 +310,10 @@ def train_ppo_family(
           f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
+        progress = jp.float32((u - 1) / max(1, num_updates - 1))
         fn = update_stop_grad if (train_cfg.algo == "asym_est" and u <= stop_grad_cutoff) else update_full_grad
         params, opt_state, env_state, obs_stats, priv_stats, rng, info = fn(
-            params, opt_state, env_state, obs_stats, priv_stats, rng
+            params, opt_state, env_state, obs_stats, priv_stats, rng, progress
         )
         if u == 1:
             jax.block_until_ready(info["mean_reward"])
@@ -324,6 +326,7 @@ def train_ppo_family(
             row = {
                 "update": u,
                 "steps": int(steps_done),
+                "progress": round(float(progress), 3),
                 "elapsed_s": round(elapsed, 2),
                 "sps": round(steps_done / max(elapsed, 1e-6), 1),
                 "steady_sps": round(steady_sps, 1),
