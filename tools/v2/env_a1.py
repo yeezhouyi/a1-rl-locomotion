@@ -1,13 +1,4 @@
-"""Vectorized JAX/MJX (Warp-ready) Unitree A1 locomotion environment for V2.
-
-Features:
-- 45D blind proprioceptive observation o_t + H=6 history ring buffer (270D)
-- 108D privileged Critic observation s_t (o_t + v_gt + 4 contacts + 8 DR + 3 push + 9x5 height scan)
-- Explicit PD torque control on <motor> actuators matching Phase 3 C++17 deployment
-- Full Domain Randomization (friction, payload/CoM wrench, Kp/Kd/torque scale, 0-1 step delay, pushes)
-- Command curriculum + tracking_sigma annealing (0.35 -> 0.15)
-- True per-env 10-level box-geom terrain curriculum state (terrain_level, spawn_x, expected_dx)
-"""
+"""Vectorized JAX/MJX (Warp-ready) Unitree A1 locomotion environment for V2."""
 from pathlib import Path
 from typing import Callable, Dict, NamedTuple, Optional, Tuple
 import jax
@@ -25,7 +16,6 @@ from tools.v2.xml_builder import build_a1_v2_xml
 
 
 def quat_rotate_inv(q: jp.ndarray, v: jp.ndarray) -> jp.ndarray:
-    """Rotate 3D vector v from world frame into body frame defined by quaternion q=(w,x,y,z)."""
     w = q[0]
     u = q[1:4]
     t = 2.0 * jp.cross(-u, v)
@@ -54,9 +44,9 @@ class EnvState(NamedTuple):
     next_push_step: jp.ndarray
     feet_air_time: jp.ndarray
     last_contact: jp.ndarray
-    terrain_level: jp.ndarray      # () int32 in [0, 9]
-    spawn_x: jp.ndarray            # () float32 episode start x
-    expected_dx: jp.ndarray        # () float32 accumulated cmd_vx * ctrl_dt
+    terrain_level: jp.ndarray
+    spawn_x: jp.ndarray
+    expected_dx: jp.ndarray
     step_count: jp.ndarray
     episode_return: jp.ndarray
     done: jp.ndarray
@@ -65,8 +55,6 @@ class EnvState(NamedTuple):
 
 
 class A1V2Env:
-    """Pure JAX/MJX Unitree A1 environment (single-env semantics, designed for jax.vmap)."""
-
     def __init__(
         self,
         asset_root: Path,
@@ -155,12 +143,10 @@ class A1V2Env:
         return mx_batched, in_axes, frictions
 
     def _sample_command(self, rng: jp.ndarray, progress: jp.ndarray) -> jp.ndarray:
-        """Command curriculum: 0..30% gentle forward walk, 30..70% ramp to full range."""
         ramp = jp.clip((progress - 0.30) / 0.40, 0.0, 1.0)
         k1, k2, k3, k4 = jax.random.split(rng, 4)
 
         if self.terrain == "curriculum":
-            # Forward-focused curriculum commands along lane +X
             vx_lo = 0.25 + ramp * (0.40 - 0.25)
             vx_hi = 0.55 + ramp * (0.90 - 0.55)
             vx = jax.random.uniform(k1, (), minval=vx_lo, maxval=vx_hi)
@@ -451,7 +437,11 @@ class A1V2Env:
 
         foot_rel_z = foot_pos[:, 2] - self.ground_height_fn(foot_pos[:, 0], foot_pos[:, 1])
         swing = 1.0 - contacts
-        r_clearance = jp.sum(jp.square(foot_rel_z - rw.max_foot_height) * swing)
+        if rw.one_sided_clearance:
+            # Penalize only under-lifting below target clearance; never penalize lifting higher
+            r_clearance = jp.sum(jp.square(jp.maximum(rw.max_foot_height - foot_rel_z, 0.0)) * swing)
+        else:
+            r_clearance = jp.sum(jp.square(foot_rel_z - rw.max_foot_height) * swing)
 
         foot_vel_xy = jp.linalg.norm(
             (foot_pos[:, :2] - state.data.site_xpos[self.foot_site_ids][:, :2]) / self.cfg.ctrl_dt,

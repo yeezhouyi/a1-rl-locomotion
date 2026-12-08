@@ -1,12 +1,4 @@
-"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2.
-
-Supports:
-- Per-env automatic 10-level terrain curriculum promotion (+1 if alive & dx >= 0.50*expected_dx,
-  matching legged_gym) and demotion (-1 if early fall or dx < 0.30*expected_dx) clipped to [0, 9]
-- Auto episode_length=600 on curriculum terrain (+67% promotion frequency, aligned with eval_terrain_v2)
-- Warm-starting Phase 2 from a Phase 1 walking checkpoint via --init-ckpt
-- Logging terrain_level_mean and terrain_level_max on every update
-"""
+"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2."""
 import argparse
 import json
 import time
@@ -90,6 +82,7 @@ def train_ppo_family(
     out_dir: Path,
     use_friction_dr: bool,
     init_ckpt: str = "",
+    start_level: int = 0,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     export_policy_config_yaml(out_dir / "policy_config.yaml", env_cfg, train_cfg)
@@ -111,7 +104,6 @@ def train_ppo_family(
         next_states, rewards = vmap_step(states, actions, mx_batched, progress)
         next_obs_clean = next_states.obs_clean
 
-        # Per-env automatic curriculum promotion / demotion (legged_gym 50% / 30% thresholds)
         if env_cfg.terrain == "curriculum":
             dx = next_states.data.qpos[:, 0] - next_states.spawn_x
             exp_dx = jp.maximum(next_states.expected_dx, 1.0)
@@ -160,7 +152,7 @@ def train_ppo_family(
     )
     opt_state = optimizer.init(params)
 
-    init_levels = jp.zeros((train_cfg.num_envs,), dtype=jp.int32)
+    init_levels = jp.full((train_cfg.num_envs,), int(np.clip(start_level, 0, 9)), dtype=jp.int32)
     env_state = vmap_reset(
         jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0), init_levels
     )
@@ -337,7 +329,8 @@ def train_ppo_family(
     progress_path = out_dir / "progress.jsonl"
     print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} ep_len={env_cfg.episode_length} "
           f"H={env_cfg.history_len} envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} "
-          f"iters={env_cfg.solver_iterations} updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
+          f"stair_boost={env_cfg.rewards.one_sided_clearance} start_level={start_level} "
+          f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
         progress = jp.float32((u - 1) / max(1, num_updates - 1))
@@ -492,14 +485,16 @@ def main():
     ap.add_argument("--envs", type=int, default=1024)
     ap.add_argument("--steps", type=int, default=30_000_000)
     ap.add_argument("--sim-dt", type=float, default=0.002)
-    ap.add_argument("--episode-length", type=int, default=0, help="0 = auto (600 on curriculum, 1000 on flat)")
+    ap.add_argument("--episode-length", type=int, default=0)
     ap.add_argument("--history-len", type=int, default=6)
     ap.add_argument("--solver-iterations", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
+    ap.add_argument("--stair-boost", action="store_true", help="Enable one-sided 13cm clearance + feet_air_time=0.8")
+    ap.add_argument("--start-level", type=int, default=0, help="Initial curriculum level [0..9]")
     ap.add_argument("--no-friction-dr", action="store_true")
-    ap.add_argument("--init-ckpt", default="", help="Optional Phase 1 latest.npz for warm-start")
+    ap.add_argument("--init-ckpt", default="")
     ap.add_argument("--teacher-ckpt", default="")
     args = ap.parse_args()
 
@@ -513,6 +508,11 @@ def main():
         terrain=args.terrain,
         impl=args.impl,
     )
+    if args.stair_boost:
+        env_cfg.rewards.one_sided_clearance = True
+        env_cfg.rewards.max_foot_height = 0.13
+        env_cfg.rewards.feet_air_time = 0.8
+
     train_cfg = TrainConfig(
         algo=args.algo,
         seed=args.seed,
@@ -526,7 +526,14 @@ def main():
             ap.error("--teacher-ckpt is required for --algo rma_student")
         train_rma_student(env_cfg, train_cfg, Path(args.teacher_ckpt), out_dir, not args.no_friction_dr)
     else:
-        train_ppo_family(env_cfg, train_cfg, out_dir, not args.no_friction_dr, init_ckpt=args.init_ckpt)
+        train_ppo_family(
+            env_cfg,
+            train_cfg,
+            out_dir,
+            not args.no_friction_dr,
+            init_ckpt=args.init_ckpt,
+            start_level=args.start_level,
+        )
 
 
 if __name__ == "__main__":

@@ -93,6 +93,7 @@ class RewardWeights:
     feet_air_time: float = 0.4
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
+    one_sided_clearance: bool = False  # True via --stair-boost: penalize only under-lifting
     stumble: float = -1.5
     action_rate: float = -0.15
     action_smoothness_2nd: float = -0.05
