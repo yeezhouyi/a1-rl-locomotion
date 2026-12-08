@@ -2,8 +2,7 @@
 + paired policy_config.yaml + paired a1_sim2sim.xml (+ mesh assets) for deploy_cpp.
 
 Verifies 3-way numerical parity (JAX/Flax <-> PyTorch <-> ONNX Runtime < 1e-5)
-across 1,000 random observations when JAX/Flax are available (and PyTorch <-> ORT
-when run in a PyTorch-only venv).
+across 1,000 random observations with full IEEE FP32 precision in JAX.
 """
 import argparse
 import json
@@ -97,8 +96,9 @@ def build_torch_policy(npz_path: Path, pcfg: dict):
 
 
 def run_jax_reference(npz_path: Path, pcfg: dict, test_x: np.ndarray):
-    """Run original Flax/JAX forward pass on test_x for 3-way JAX <-> Torch <-> ORT parity."""
+    """Run original Flax/JAX forward pass with highest (IEEE FP32) matmul precision."""
     import jax
+    jax.config.update("jax_default_matmul_precision", "highest")
     import jax.numpy as jp
     from tools.v2.networks import GaussianActorCritic, RMAStudentAdapter, load_checkpoint_npz, normalize_obs
 
