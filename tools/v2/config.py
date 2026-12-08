@@ -3,8 +3,7 @@
 Single source of truth shared between JAX/MJX training, Python OOD evaluation,
 PyTorch/ONNX export, and Phase 3 C++17 deployment.
 Frozen Phase 1 baseline (fix2): Kp=30.0, Kd=0.8 (explicit PD aligned with V1-GPU),
-sim_dt=0.002, action_rate=-0.15, action_smoothness_2nd=-0.05.
-Phase 2 stair clearance: max_foot_height=0.14 m (clears 10-12 cm risers + 2 cm foot radius).
+sim_dt=0.002, action_rate=-0.15, action_smoothness_2nd=-0.05, max_foot_height=0.10.
 """
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -93,7 +92,7 @@ class RewardWeights:
     target_base_height: float = 0.28
     feet_air_time: float = 0.4
     feet_clearance: float = -0.5
-    max_foot_height: float = 0.14  # Raised from 0.10 -> 0.14 m to clear 10-12 cm stairs
+    max_foot_height: float = 0.10
     stumble: float = -1.5
     action_rate: float = -0.15
     action_smoothness_2nd: float = -0.05
