@@ -1,8 +1,33 @@
 # 四足机器人强化学习控制与运动自适应
 
-基于 Unitree A1 仿真模型，研究 **PPO 控制、RMA 历史适应、GPU 并行训练与地形迁移评估**。先独立实现 CPU 上的 PPO/RMA 核心链路，再借鉴 MuJoCo Playground / Brax 扩展 GPU 任务，使用固定对照和失败回合检验结果。
+基于 Unitree A1 仿真模型，研究 **单阶段非对称 Actor-Critic（DreamWaQ-lite 盲走速度估计）、10 级地形课程、C++17 ONNX 双频 Sim2Sim 部署**（V2），并完整保留早期 **CPU PPO/RMA 与 GPU Brax 基线**（V1）。所有数据均来自实测记录，保留对照实验与已知失败边界。
 
-**[▶ 在线演示](https://yeezhouyi.github.io/a1-rl-locomotion/) · [下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
+**V2 入口：[V2 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [C++17 Sim2Sim 15s 视频](docs/media/a1_v2_sim2sim_15s.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
+
+**V1 入口：[▶ 在线演示](https://yeezhouyi.github.io/a1-rl-locomotion/) · [下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
+
+## V2 升级：非对称 AC + 地形课程 + C++17 ONNX Sim2Sim
+
+V2 在不改动 V1 基线（`src/rma_local/`、`tools/gpu_*.py`）的前提下，于 `tools/v2/` 与 `deploy_cpp/` 构建了端到端盲走控制与跨引擎部署链路（`sim_dt = 0.002 s`、500 Hz 显式 PD `Kp=30.0, Kd=0.8`、`solver_iterations = 12`）：
+
+| 阶段 | 核心内容 | 实测结果与边界 |
+|---|---|---|
+| **Phase 1：算法对照** | 45D 本体感知 × `H=6` 历史（270D Actor）+ 显式速度/隐变量估计器（DreamWaQ-lite）+ 108D 特权 Critic，4 算法 × 3 种子对照 | `12/12` 稳定行走；Nominal RMSE：Oracle `0.132±0.009` < RMA `0.146±0.018` < **Asym+Est `0.164±0.008`** < DR-PPO `0.195±0.034` m/s；Asym+Est 全场景 100% 存活、`vel_est_mae = 0.035–0.054 m/s`、`CoT = 1.10`；`H=10` 消融冷启动从 `0.38 s` 降至 `0.20 s` |
+| **Phase 2：10 级地形课程** | 260 个静态 `margin="0"` box 几何体（30 赛道：斜坡 5°–20°、离散凸台 ±2–±6 cm、台阶 3–12 cm）；L4 稳态吞吐 **75,744 ctrl-steps/s** | `v2_p2_stairboost_30m`（基于 100M 课程权重续训 30M）：斜坡 10/10 级达标（`6.44–6.91 m`，均超 `6.24 m` 门禁）；台阶至 8 cm 稳定攀爬（`3.59–6.33 m`），9–12 cm 受限于 `action_scale=0.5 rad` 抬腿上限；离散凸台 `5.15–6.05 m` 无跌倒但欠速（通过率 `0–28%`，系台阶奖励权衡）；100M 原跑后期存在单向晋级导致的低级别遗忘，详见 [docs/v2_results.md](docs/v2_results.md) |
+| **Phase 3：ONNX 与 C++17 部署** | Flax `.npz` → PyTorch → ONNX (`opset 17`) 三方对拍；零堆分配 C++17（50 Hz ONNX + 500 Hz PD + 15 ms 延迟队列 + `±1.0 m/s` 双向侧推） | 1,000 样本三方最大误差 `3.01e-6 / 3.64e-6`（`< 1e-5` 门禁通过）；平地 62-geom 靶场 15 s 测试 **`fallen = false`**，推理延迟 **`p50 = 41.1 μs` / `p99 = 110.6 μs`**（`< 500 μs` 门禁 4.5× 余量）；稳态窗口（`t >= 1.0 s`）`mean_vx = 0.692 m/s`、`RMSE = 0.132 m/s`、`est_mae = 0.045 m/s`；`8.5–15.0 s` 最低速度 `0.450 m/s`、`min_z = 0.173 m` 无停滞 |
+
+### V2 实测图表
+
+![Phase 1 算法 OOD 泛化与冷启动对照](docs/media/fig1_algo_ood_coldstart.png)
+
+![Phase 2 30 赛道盲走地形热力图（v2_p2_stairboost_30m）](docs/media/fig2_terrain_curriculum_heatmap.png)
+
+![Phase 3 C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与推理延迟](docs/media/fig3_sim2sim_vel_push_tracking.png)
+
+- 对应 15 秒原速录屏与 50 Hz 遥测数据：[a1_v2_sim2sim_15s.mp4](docs/media/a1_v2_sim2sim_15s.mp4) · [sim2sim_telemetry.csv](docs/media/sim2sim_telemetry.csv)
+- 完整实验设计、统计窗口与局限分析见 [docs/v2_results.md](docs/v2_results.md)，训练/导出/C++ 编译命令见 [tools/v2/README_V2.md](tools/v2/README_V2.md)。
+
+## V1 基线：CPU RMA 与 GPU 课程对照
 
 ![A1 完整上下坡演示](docs/media/slope.jpg)
 
@@ -12,14 +37,16 @@
 
 | 部分 | 实现与复用边界 |
 |---|---|
-| CPU PPO / RMA | 独立实现PPO/GAE、特权教师、历史适应器、域随机化及固定/零隐变量、打乱历史对照 |
-| GPU PPO | 复用Brax PPO和Playground任务，适配A1传感器、PD控制、碰撞、资产与独立评估 |
+| V2 非对称 AC 与地形课程 | 独立实现 Flax/JAX 45D×H 盲走策略 + DreamWaQ-lite 速度估计器、10 级 box 地形课程、4 算法多种子基准与一键 Colab 复现 |
+| V2 C++17 ONNX Sim2Sim | 独立实现 Flax→PyTorch→ONNX 三方对拍导出、零堆分配 C++17 双频（50 Hz / 500 Hz）控制环、15 ms 延迟队列与 CPU MuJoCo 遥测/视频管线 |
+| CPU PPO / RMA（V1） | 独立实现PPO/GAE、特权教师、历史适应器、域随机化及固定/零隐变量、打乱历史对照 |
+| GPU PPO（V1） | 复用Brax PPO和Playground任务，适配A1传感器、PD控制、碰撞、资产与独立评估 |
 | 诊断与任务扩展 | 原地站立诊断、奖励配置探索、地形空间覆盖、约束容量及检查点恢复故障修复 |
 | 地形与演示 | 本地真实box台阶/坡面；参考legged_gym航向指令反馈；完整穿越验收、逐步轨迹与视频 |
 
-GPU actor为48维，含局部线速度；critic为123维特权观测。GPU路线**没有RMA历史适应器**，与CPU的45维盲行策略不可直接归因比较。源码归属及许可证见[第三方声明](THIRD_PARTY_NOTICES.md)和[来源说明](docs/gpu_sources.md)。
+V1 的 GPU actor为48维，含局部线速度；critic为123维特权观测，**没有RMA历史适应器**，与CPU的45维盲行策略不可直接归因比较（V2 已统一为 45 维本体感知历史盲走）。源码归属及许可证见[第三方声明](THIRD_PARTY_NOTICES.md)和[来源说明](docs/gpu_sources.md)。
 
-## 实测结果
+## V1 实测结果
 
 | 实验 | 结果 | 解释 |
 |---|---|---|
@@ -33,7 +60,7 @@ GPU actor为48维，含局部线速度；critic为123维特权观测。GPU路线
 
 地形任务达标要求完整20秒、无跌倒/越界、最终x≥6m、平面速度向量RMSE<0.2m/s、yawRMSE<0.3rad/s。视频按每场景首个达标回合选取，不代表公开了所有评估视频；全部8回合指标在[evidence](evidence/README.md)，两组轨迹在Release。
 
-[坡地台阶结果](docs/gpu_course_results.md) · [GPU结果与故障分析](docs/gpu_results.md) · [CPU多种子结果](docs/third_results.md) · [传感器压力测试](docs/fourth_results.md)
+[V2 基准报告](docs/v2_results.md) · [坡地台阶结果](docs/gpu_course_results.md) · [GPU结果与故障分析](docs/gpu_results.md) · [CPU多种子结果](docs/third_results.md) · [传感器压力测试](docs/fourth_results.md)
 
 ## 快速开始：CPU核心实现
 
@@ -103,9 +130,13 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl python tools/train_gpu_a1.py \
 
 ## 代码导航与许可
 
-- [`src/rma_local`](src/rma_local)：CPU PPO、RMA、训练与评估。
-- [`tools/gpu_a1_env.py`](tools/gpu_a1_env.py)、[`gpu_course_env.py`](tools/gpu_course_env.py)：GPU任务适配。
-- [`train_gpu_a1.py`](tools/train_gpu_a1.py)、[`evaluate_gpu_course.py`](tools/evaluate_gpu_course.py)：训练和完整穿越评估。
+- [`tools/v2`](tools/v2)：V2 单阶段非对称 AC、10 级地形课程、ONNX 三方对拍导出、基准绘图与视频渲染（详见 [`README_V2.md`](tools/v2/README_V2.md)）。
+- [`deploy_cpp`](deploy_cpp)：V2 零堆分配 C++17 ONNX Runtime + 500 Hz 显式 PD Sim2Sim 部署代码。
+- [`notebooks/v2_colab_runner.ipynb`](notebooks/v2_colab_runner.ipynb)：Colab L4/T4 端到端复现脚本。
+- [`docs/v2_results.md`](docs/v2_results.md)：V2 完整实测基准报告（Phase 1–4 数据、统计窗口与局限说明）。
+- [`src/rma_local`](src/rma_local)：V1 CPU PPO、RMA、训练与评估。
+- [`tools/gpu_a1_env.py`](tools/gpu_a1_env.py)、[`gpu_course_env.py`](tools/gpu_course_env.py)：V1 GPU任务适配。
+- [`train_gpu_a1.py`](tools/train_gpu_a1.py)、[`evaluate_gpu_course.py`](tools/evaluate_gpu_course.py)：V1 训练和完整穿越评估。
 - [`gpu_checkpoint.py`](tools/gpu_checkpoint.py)：Brax nullable initializer恢复兼容修复。
 - [`tests`](tests)：GAE终止/timeout、历史状态、随机化及地形契约。
 - [`evidence`](evidence)：公开测量记录；个人绝对路径替换为占位符，指标未改写。
