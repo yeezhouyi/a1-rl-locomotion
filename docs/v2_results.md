@@ -23,10 +23,12 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
 ## 2. Phase 2: 10-Level Box-Geom Terrain Curriculum (500 Hz Explicit PD)
 
 - **Physics & throughput**: Replaced `hfield` with 260 static `margin="0"` box geoms (30 lanes: 3 families × 10 levels). Achieved **75,744 steady control steps/s** (1,536 envs on NVIDIA L4) and **56,985 control steps/s** (1,024 envs on RTX 4060 Laptop).
-- **Automatic per-env curriculum**: `promote >= 0.50 * expected_dx`, `demote < 0.30 * expected_dx` (`episode_length=600`). Climbed `terrain_level_mean: 0.00 -> 5.48`, `terrain_level_max: 9.0` (Level 10).
+- **Automatic per-env curriculum**: `promote >= 0.50 * expected_dx`, `demote < 0.30 * expected_dx` (`episode_length=600`).
+  - 100M-step run (`v2_p2_curr100m_s0`, 1,536 envs): `terrain_level_mean` climbed `0.00 -> 5.16` by 50M steps, then **plateaued at 5.16 for the remaining 50M steps** while `lin_vel_err` regressed `0.287 -> 0.330`. Because promotion is effectively one-way, the training distribution concentrated at Levels 5–6 and the policy **forgot the low levels**: the post-hoc 30-lane sweep shows `slopes L1–L4 = 0%` and `discrete = 0%` at every level, even though the same configuration reached `slopes 91–100%` after only 20M steps at 512 envs. The final 50M steps of this run did not produce a usable policy.
+  - 30M-step continuation (`v2_p2_stairboost_30m`, warm-started from the 100M checkpoint): `terrain_level_mean 4.00 -> 5.48`, `terrain_level_max 9.0`; low-level slopes recovered (`L1–L4 = 91/100/81/75%`).
 - **30-lane blind evaluation (`v2_p2_stairboost_30m`, one-sided 13 cm clearance + `feet_air_time=0.8`, 32 ep/lane, 12 s horizon)**:
   - **Slopes (5° → 20°)**: All 10 levels `mean_dx = 6.44 – 6.91 m` (exceeding 6.24 m / 80% expected distance threshold across every incline up to 20°).
-  - **Discrete Obstacles (±2 → ±6 cm)**: All 10 levels `mean_dx = 5.27 – 6.05 m`, zero falls.
+  - **Discrete Obstacles (±2 → ±6 cm)**: All 10 levels `mean_dx = 5.15 – 6.05 m` with zero falls, but **every level stays below the 6.24 m (80% of expected) success threshold**, so the discrete family scores `0 – 28%` blind traversal success. The robot does not fall — it under-tracks (~0.43–0.50 m/s against a 0.65 m/s command). Note this is a regression versus the 20M flat-curriculum baseline, which reached `72 – 100%` on the same family; the stair-oriented reward change (`one-sided 13 cm clearance` + `feet_air_time=0.8`) traded discrete-obstacle capability for slope/stair margin.
   - **Stairs (3 → 12 cm)**: Climbs cleanly up to 8 cm (`L1 3cm: 6.33 m`, `L5 7cm: 4.50 m`, `L6 8cm: 3.59 m`), explicit velocity estimator MAE **`0.0635 m/s`** on rough terrain; L7–L10 (9–12 cm) hits the kinematic lift ceiling of `action_scale=0.5 rad` around `q0`.
 
 ## 3. Phase 3: ONNX 3-Way Parity & C++17 Async Dual-Frequency Sim2Sim
@@ -44,6 +46,6 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
 ## 4. Media & Artifacts
 
 - `docs/media/fig1_algo_ood_coldstart.png`: Phase 1 4-algorithm OOD RMSE + cold-start curves (3-seed mean ± std)
-- `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap
+- `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap — **generated from `v2_p2_stairboost_30m`** (30M continuation run, 32 episodes/lane, 12 s horizon, 6.24 m success threshold), *not* from the 100M run whose high-level curriculum caused low-level forgetting (see §2)
 - `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under pushes + latency histogram
 - `docs/media/a1_v2_sim2sim_30s.mp4`: 30 s @ 50 fps CPU MuJoCo Sim2Sim demo video with real-time HUD overlay
