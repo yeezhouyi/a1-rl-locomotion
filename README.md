@@ -1,8 +1,10 @@
 # 四足机器人强化学习控制与运动自适应
 
+[![CI](https://github.com/yeezhouyi/a1-rl-locomotion/actions/workflows/ci.yml/badge.svg)](https://github.com/yeezhouyi/a1-rl-locomotion/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE) [![Release v2.0](https://img.shields.io/github/v/release/yeezhouyi/a1-rl-locomotion)](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.0)
+
 基于 Unitree A1 仿真模型，研究 **单阶段非对称 Actor-Critic（DreamWaQ-lite 盲走速度估计）、10 级地形课程、C++17 ONNX 双频 Sim2Sim 部署**（V2），并完整保留早期 **CPU PPO/RMA 与 GPU Brax 基线**（V1）。所有数据均来自实测记录，保留对照实验与已知失败边界。
 
-**V2 入口：[V2 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [C++17 Sim2Sim 15s 视频](docs/media/a1_v2_sim2sim_15s.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
+**V2 入口：[v2.0 Release（ONNX + XML 1 分钟体验）](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.0) · [V2 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [C++17 Sim2Sim 15s 视频](docs/media/a1_v2_sim2sim_15s.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
 
 **V1 入口：[▶ 在线演示](https://yeezhouyi.github.io/a1-rl-locomotion/) · [下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
 

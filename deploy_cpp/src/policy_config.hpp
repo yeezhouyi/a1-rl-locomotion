@@ -28,6 +28,10 @@ struct PolicyConfig {
   float kd = 0.8f;
   float torque_limit = 33.5f;
   float action_scale = 0.5f;
+  std::array<float, 12> action_scale_vec = {
+      0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f,
+      0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+  bool has_action_scale_vec = false;
 
   float scale_ang_vel = 0.25f;
   float scale_gravity = 1.0f;
@@ -120,6 +124,7 @@ inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
         else if (current_list == "default_dof_pos") cfg.default_dof_pos[list_idx] = std::stof(val);
         else if (current_list == "dof_pos_lower") cfg.dof_pos_lower[list_idx] = std::stof(val);
         else if (current_list == "dof_pos_upper") cfg.dof_pos_upper[list_idx] = std::stof(val);
+        else if (current_list == "action_scale_vec") { cfg.action_scale_vec[list_idx] = std::stof(val); cfg.has_action_scale_vec = true; }
       }
       ++list_idx;
       continue;
@@ -152,6 +157,7 @@ inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
         else if (key == "default_dof_pos") cfg.default_dof_pos[i] = std::stof(items[i]);
         else if (key == "dof_pos_lower") cfg.dof_pos_lower[i] = std::stof(items[i]);
         else if (key == "dof_pos_upper") cfg.dof_pos_upper[i] = std::stof(items[i]);
+        else if (key == "action_scale_vec") { cfg.action_scale_vec[i] = std::stof(items[i]); cfg.has_action_scale_vec = true; }
       }
       continue;
     }
@@ -166,7 +172,7 @@ inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
     else if (full_key == "kp") cfg.kp = std::stof(val);
     else if (full_key == "kd") cfg.kd = std::stof(val);
     else if (full_key == "torque_limit") cfg.torque_limit = std::stof(val);
-    else if (full_key == "action_scale") cfg.action_scale = std::stof(val);
+    else if (full_key == "action_scale") { cfg.action_scale = std::stof(val); if (!cfg.has_action_scale_vec) cfg.action_scale_vec.fill(cfg.action_scale); }
     else if (full_key == "obs_scales.ang_vel") cfg.scale_ang_vel = std::stof(val);
     else if (full_key == "obs_scales.gravity") cfg.scale_gravity = std::stof(val);
     else if (full_key == "obs_scales.cmd_lin_vel") cfg.scale_cmd_lin_vel = std::stof(val);

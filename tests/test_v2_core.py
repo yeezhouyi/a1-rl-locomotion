@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from tools.v2.config import (
+    DEFAULT_PER_JOINT_ACTION_SCALE,
     DEFAULT_DOF_POS,
     DOF_POS_LOWER,
     DOF_POS_UPPER,
@@ -14,6 +15,7 @@ from tools.v2.terrain_curriculum import (
     NUM_LEVELS,
     STAIR_NUM_STEPS,
     append_curriculum_geoms,
+    append_single_lane_geoms,
     curriculum_ground_height,
     discrete_amp_m,
     lane_center_xy,
@@ -80,3 +82,20 @@ def test_cpp_main_deployment_contracts():
     assert "std::deque" not in main_cpp
     assert "actuator_trnid" in main_cpp
     assert "step_pos_power_w" in main_cpp
+
+
+def test_per_joint_action_scale_and_single_lane_geoms():
+    cfg_scalar = EnvConfig()
+    assert cfg_scalar.action_scale_12 == (0.5,) * 12
+
+    cfg_vec = EnvConfig(action_scale_vec=DEFAULT_PER_JOINT_ACTION_SCALE)
+    assert len(cfg_vec.action_scale_12) == 12
+    assert cfg_vec.action_scale_12[0] == 0.30
+    assert cfg_vec.action_scale_12[1] == 0.70
+    assert cfg_vec.action_scale_12[2] == 0.75
+
+    # Single-lane deployment geoms: stairs=13 boxes, slope=3 boxes, discrete=10 boxes
+    for fam, expected_count in ((0, 13), (1, 3), (2, 10)):
+        w = ET.Element("worldbody")
+        assert append_single_lane_geoms(w, fam, 5) == expected_count
+        assert len(list(w)) == expected_count
