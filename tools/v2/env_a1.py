@@ -439,6 +439,12 @@ class A1V2Env:
         r_air = jp.sum((feet_air_time - 0.25) * first_contact) * moving.astype(jp.float32)
         feet_air_time = feet_air_time * (1.0 - contacts)
 
+        # Optional diagonal trot shaping (--upright-trot): FR+RL vs FL+RR in-phase,
+        # the two diagonal pairs anti-phase. Inactive when rw.trot_gait == 0.0.
+        diag_sync = (1.0 - jp.abs(contacts[0] - contacts[3])) + (1.0 - jp.abs(contacts[1] - contacts[2]))
+        diag_anti = jp.abs(contacts[0] - contacts[1]) + jp.abs(contacts[2] - contacts[3])
+        r_trot = 0.25 * (diag_sync + diag_anti) * moving.astype(jp.float32)
+
         foot_rel_z = foot_pos[:, 2] - self.ground_height_fn(foot_pos[:, 0], foot_pos[:, 1])
         swing = 1.0 - contacts
         if rw.one_sided_clearance:
@@ -480,6 +486,7 @@ class A1V2Env:
             + rw.orientation * r_orient
             + rw.base_height * r_height
             + rw.feet_air_time * r_air
+            + rw.trot_gait * r_trot
             + rw.feet_clearance * r_clearance
             + rw.stumble * stumble_flag
             + rw.action_rate * r_act_rate

@@ -512,6 +512,7 @@ def main():
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
     ap.add_argument("--stair-boost", action="store_true", help="Enable one-sided 12cm clearance + balanced feet_air_time=0.45")
     ap.add_argument("--per-joint-scale", action="store_true", help="Use per-joint action_scale (hip=0.30, thigh=0.70, calf=0.75)")
+    ap.add_argument("--upright-trot", action="store_true", help="Optional gait shaping: taller stance + diagonal trot (base_height=-25, pose=-0.30, feet_air_time=0.60, trot_gait=0.35)")
     ap.add_argument("--start-level", type=int, default=0, help="Initial curriculum level [0..9]")
     ap.add_argument("--no-friction-dr", action="store_true")
     ap.add_argument("--init-ckpt", default="")
@@ -532,6 +533,11 @@ def main():
         env_cfg.rewards.one_sided_clearance = True
         env_cfg.rewards.max_foot_height = 0.12
         env_cfg.rewards.feet_air_time = 0.45
+    if args.upright_trot:
+        env_cfg.rewards.base_height = -25.0
+        env_cfg.rewards.pose = -0.30
+        env_cfg.rewards.feet_air_time = 0.60
+        env_cfg.rewards.trot_gait = 0.35
     if args.per_joint_scale:
         env_cfg.action_scale_vec = DEFAULT_PER_JOINT_ACTION_SCALE
 

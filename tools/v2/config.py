@@ -98,6 +98,7 @@ class RewardWeights:
     base_height: float = -2.0
     target_base_height: float = 0.28
     feet_air_time: float = 0.4
+    trot_gait: float = 0.0  # >0 via --upright-trot: diagonal trot phase shaping
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
     one_sided_clearance: bool = False  # True via --stair-boost: penalize only under-lifting
