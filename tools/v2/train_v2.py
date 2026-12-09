@@ -10,7 +10,7 @@ import jax.numpy as jp
 import numpy as np
 import optax
 
-from tools.v2.config import EnvConfig, TrainConfig, export_policy_config_yaml
+from tools.v2.config import DEFAULT_PER_JOINT_ACTION_SCALE, EnvConfig, TrainConfig, export_policy_config_yaml
 from tools.v2.env_a1 import A1V2Env, EnvState
 from tools.v2.networks import (
     GaussianActorCritic,
@@ -97,13 +97,18 @@ def train_ppo_family(
         mx_batched, mx_in_axes = env.mx, None
         frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
 
-    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None, 0)))
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None, 0, 0)))
+    # Family-bound curriculum: each env trains one terrain family (0=stairs, 1=slopes, 2=discrete)
+    # Orthogonal 20% anchor slots (idx % 5 == 0; gcd(3, 5) == 1) uniformly sample [0..9] to prevent forgetting.
+    env_families = jp.arange(train_cfg.num_envs, dtype=jp.int32) % 3
+    is_anchor_env = (jp.arange(train_cfg.num_envs, dtype=jp.int32) % 5) == 0
     vmap_step = jax.jit(jax.vmap(env.step, in_axes=(0, 0, mx_in_axes, None)))
 
     def step_with_autoreset(states: EnvState, actions: jp.ndarray, reset_rng: jp.ndarray, progress: jp.ndarray):
         next_states, rewards = vmap_step(states, actions, mx_batched, progress)
         next_obs_clean = next_states.obs_clean
 
+        k_rst_split, k_wrap, k_anchor = jax.random.split(reset_rng, 3)
         if env_cfg.terrain == "curriculum":
             dx = next_states.data.qpos[:, 0] - next_states.spawn_x
             exp_dx = jp.maximum(next_states.expected_dx, 1.0)
@@ -111,12 +116,18 @@ def train_ppo_family(
             promote = survived_full & (dx >= 0.50 * exp_dx)
             demote = (~survived_full) | (dx < 0.30 * exp_dx)
             delta_lvl = jp.where(promote, 1, jp.where(demote, -1, 0)).astype(jp.int32)
-            next_levels = jp.clip(next_states.terrain_level + delta_lvl, 0, 9)
+            raw_next = next_states.terrain_level + delta_lvl
+            # legged_gym wrap-around: mastered envs (>9) uniformly revisit [0, 9]
+            rand_wrap = jax.random.randint(k_wrap, (train_cfg.num_envs,), 0, 10)
+            curr_next = jp.where(raw_next > 9, rand_wrap, jp.clip(raw_next, 0, 9))
+            # 20% permanent uniform-level anchor envs per family prevent low-level forgetting
+            rand_anchor = jax.random.randint(k_anchor, (train_cfg.num_envs,), 0, 10)
+            next_levels = jp.where(is_anchor_env, rand_anchor, curr_next)
         else:
             next_levels = next_states.terrain_level
 
-        reset_keys = jax.random.split(reset_rng, train_cfg.num_envs)
-        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress, next_levels)
+        reset_keys = jax.random.split(k_rst_split, train_cfg.num_envs)
+        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress, next_levels, env_families)
         final_states = _select_autoreset(fresh_states, next_states, next_states.done, train_cfg.num_envs)
         return final_states, rewards, next_states.done, next_obs_clean
 
@@ -152,9 +163,12 @@ def train_ppo_family(
     )
     opt_state = optimizer.init(params)
 
-    init_levels = jp.full((train_cfg.num_envs,), int(np.clip(start_level, 0, 9)), dtype=jp.int32)
+    k_rst_init, k_anchor_init = jax.random.split(k_rst, 2)
+    base_init = jp.full((train_cfg.num_envs,), int(np.clip(start_level, 0, 9)), dtype=jp.int32)
+    rand_init = jax.random.randint(k_anchor_init, (train_cfg.num_envs,), 0, 10)
+    init_levels = jp.where(is_anchor_env & (env_cfg.terrain == "curriculum"), rand_init, base_init)
     env_state = vmap_reset(
-        jax.random.split(k_rst, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0), init_levels
+        jax.random.split(k_rst_init, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0), init_levels, env_families
     )
 
     def make_update_step(stop_est_grad: bool):
@@ -314,8 +328,13 @@ def train_ppo_family(
             train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
             train_info["action_delta"] = jp.mean(step_metrics["action_delta"])
             train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
-            train_info["terrain_level_mean"] = jp.mean(env_state.terrain_level.astype(jp.float32))
-            train_info["terrain_level_max"] = jp.max(env_state.terrain_level.astype(jp.float32))
+            lvls_f = env_state.terrain_level.astype(jp.float32)
+            non_anchor = (~is_anchor_env).astype(jp.float32)
+            train_info["terrain_level_mean"] = jp.sum(lvls_f * non_anchor) / jp.maximum(jp.sum(non_anchor), 1.0)
+            train_info["terrain_level_max"] = jp.max(lvls_f)
+            for fam_i, fam_key in ((0, "lvl_stairs"), (1, "lvl_slopes"), (2, "lvl_discrete")):
+                m_f = ((env_families == fam_i) & (~is_anchor_env)).astype(jp.float32)
+                train_info[fam_key] = jp.sum(lvls_f * m_f) / jp.maximum(jp.sum(m_f), 1.0)
             return params, opt_state, env_state, obs_stats_new, priv_stats_new, rng, train_info
 
         return _update
@@ -491,7 +510,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
-    ap.add_argument("--stair-boost", action="store_true", help="Enable one-sided 13cm clearance + feet_air_time=0.8")
+    ap.add_argument("--stair-boost", action="store_true", help="Enable one-sided 12cm clearance + balanced feet_air_time=0.45")
+    ap.add_argument("--per-joint-scale", action="store_true", help="Use per-joint action_scale (hip=0.30, thigh=0.70, calf=0.75)")
     ap.add_argument("--start-level", type=int, default=0, help="Initial curriculum level [0..9]")
     ap.add_argument("--no-friction-dr", action="store_true")
     ap.add_argument("--init-ckpt", default="")
@@ -510,8 +530,10 @@ def main():
     )
     if args.stair_boost:
         env_cfg.rewards.one_sided_clearance = True
-        env_cfg.rewards.max_foot_height = 0.13
-        env_cfg.rewards.feet_air_time = 0.8
+        env_cfg.rewards.max_foot_height = 0.12
+        env_cfg.rewards.feet_air_time = 0.45
+    if args.per_joint_scale:
+        env_cfg.action_scale_vec = DEFAULT_PER_JOINT_ACTION_SCALE
 
     train_cfg = TrainConfig(
         algo=args.algo,

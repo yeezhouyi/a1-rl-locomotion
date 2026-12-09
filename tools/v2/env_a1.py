@@ -115,6 +115,7 @@ class A1V2Env:
         self.q0 = jp.array(DEFAULT_DOF_POS, dtype=jp.float32)
         self.dof_lower = jp.array(DOF_POS_LOWER, dtype=jp.float32)
         self.dof_upper = jp.array(DOF_POS_UPPER, dtype=jp.float32)
+        self.action_scale_vec = jp.array(cfg.action_scale_12, dtype=jp.float32)
         self.soft_lower = self.q0 + 0.95 * (self.dof_lower - self.q0)
         self.soft_upper = self.q0 + 0.95 * (self.dof_upper - self.q0)
         self.total_mass = float(jp.sum(self.mj_model.body_mass))
@@ -255,6 +256,7 @@ class A1V2Env:
         friction_val: Optional[jp.ndarray] = None,
         progress: jp.ndarray = jp.float32(1.0),
         terrain_level: jp.ndarray = jp.int32(0),
+        terrain_family: jp.ndarray = jp.int32(-1),
     ) -> EnvState:
         mx = self.mx if mx is None else mx
         mu = jp.float32(0.8) if friction_val is None else jp.float32(friction_val)
@@ -263,7 +265,9 @@ class A1V2Env:
         k_pos, k_yaw, k_q, k_cmd, k_dr, k_push, k_obs, k_next = jax.random.split(rng, 8)
         if self.terrain == "curriculum":
             from tools.v2.terrain_curriculum import NUM_FAMILIES, lane_spawn_xy
-            fam = jax.random.randint(k_pos, (), 0, NUM_FAMILIES)
+            fam_rand = jax.random.randint(k_pos, (), 0, NUM_FAMILIES)
+            fam_in = jp.asarray(terrain_family, dtype=jp.int32)
+            fam = jp.where(fam_in >= 0, jp.clip(fam_in, 0, NUM_FAMILIES - 1), fam_rand)
             x, y = lane_spawn_xy(fam, lvl)
             yaw = jax.random.uniform(k_yaw, (), minval=-0.10, maxval=0.10)
         else:
@@ -345,7 +349,7 @@ class A1V2Env:
         action = jp.clip(action, -1.0, 1.0)
 
         eff_action = jp.where(state.action_delay > 0, state.delayed_action, action)
-        q_des = jp.clip(self.q0 + self.cfg.action_scale * eff_action, self.dof_lower, self.dof_upper)
+        q_des = jp.clip(self.q0 + self.action_scale_vec * eff_action, self.dof_lower, self.dof_upper)
 
         kp = self.cfg.kp * state.dr_params[5]
         kd = self.cfg.kd * state.dr_params[6]
