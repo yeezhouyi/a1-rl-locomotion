@@ -27,6 +27,7 @@ V2 在不改动 V1 基线（`src/rma_local/`、`tools/gpu_*.py`）的前提下�
 ![Phase 3 C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与推理延迟](docs/media/fig3_sim2sim_vel_push_tracking.png)
 
 - 对应 15 秒原速录屏与 50 Hz 遥测数据：[a1_v2_sim2sim_15s.mp4](docs/media/a1_v2_sim2sim_15s.mp4) · [sim2sim_telemetry.csv](docs/media/sim2sim_telemetry.csv)
+- 跨引擎同源回放（C++ 导出轨迹 → MuJoCo 渲染）：[平地 15 s 双向侧推](docs/media/a1_v2_sim2sim_15s_replay.mp4) · [slope:5 13.3° 上下坡 7.01 m](docs/media/a1_v2_sim2sim_slope_l5.mp4) · [stair:5 8 cm 上下台阶 5.64 m](docs/media/a1_v2_upright_stair_l5.mp4)
 - 完整实验设计、统计窗口与局限分析见 [docs/v2_results.md](docs/v2_results.md)，训练/导出/C++ 编译命令见 [tools/v2/README_V2.md](tools/v2/README_V2.md)。
 
 ## V1 基线：CPU RMA 与 GPU 课程对照

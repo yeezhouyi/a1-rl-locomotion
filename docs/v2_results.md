@@ -78,3 +78,6 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
 - `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap — **generated from `v2_p2_stairboost_30m`** (30M continuation run, 32 episodes/lane, 12 s horizon, 6.24 m success threshold), *not* from the 100M run whose high-level curriculum caused low-level forgetting (see §2)
 - `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under ±1.0 m/s pushes + inference latency histogram — from `v2_p2_stairboost_30m` on the flat deploy scene
 - `docs/media/a1_v2_sim2sim_15s.mp4`: 15 s @ 50 fps CPU MuJoCo Sim2Sim demo (HUD: ONNX `p50/p99`, 15 ms delay, $\hat{v}_t$ vs $v_t^{\text{gt}}$, push markers) — from `v2_p2_stairboost_30m` on the flat 62-geom deployment scene; replaces the earlier 30 s clip recorded against the wall-colliding `terrain="curriculum"` target XML
+- `docs/media/a1_v2_sim2sim_15s_replay.mp4`: 15 s same-source replay of the Run 2 flat trajectory — the exact C++ `--traj-csv` qpos is re-simulated and rendered, not an independent rollout
+- `docs/media/a1_v2_sim2sim_slope_l5.mp4`: Run 2 `slope:5` (13.3°) full 7.01 m climb-and-descent, 12 s replay
+- `docs/media/a1_v2_upright_stair_l5.mp4`: Run 3 `stair:5` (6 × 8.0 cm) full 5.64 m climb-and-descent, 12 s replay
