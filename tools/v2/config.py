@@ -40,6 +40,13 @@ DOF_POS_LOWER: Tuple[float, ...] = (
     -0.802851, -1.0472, -2.69653,
 )
 
+DEFAULT_PER_JOINT_ACTION_SCALE: Tuple[float, ...] = (
+    0.30, 0.70, 0.75,
+    0.30, 0.70, 0.75,
+    0.30, 0.70, 0.75,
+    0.30, 0.70, 0.75,
+)
+
 DOF_POS_UPPER: Tuple[float, ...] = (
     0.802851, 4.18879, -0.916298,
     0.802851, 4.18879, -0.916298,
@@ -91,6 +98,7 @@ class RewardWeights:
     base_height: float = -2.0
     target_base_height: float = 0.28
     feet_air_time: float = 0.4
+    trot_gait: float = 0.0  # >0 via --upright-trot: diagonal trot phase shaping
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
     one_sided_clearance: bool = False  # True via --stair-boost: penalize only under-lifting
@@ -124,6 +132,7 @@ class EnvConfig:
     kd: float = 0.8
     torque_limit: float = 33.5
     action_scale: float = 0.5
+    action_scale_vec: Tuple[float, ...] = ()
     cmd_vx_range: Tuple[float, float] = (-0.6, 1.2)
     cmd_vy_range: Tuple[float, float] = (-0.4, 0.4)
     cmd_wz_range: Tuple[float, float] = (-0.8, 0.8)
@@ -137,6 +146,12 @@ class EnvConfig:
     @property
     def n_substeps(self) -> int:
         return int(round(self.ctrl_dt / self.sim_dt))
+
+    @property
+    def action_scale_12(self) -> Tuple[float, ...]:
+        if len(self.action_scale_vec) == 12:
+            return tuple(float(v) for v in self.action_scale_vec)
+        return (float(self.action_scale),) * 12
 
 
 @dataclass
@@ -187,6 +202,7 @@ def export_policy_config_yaml(
         "kd": env_cfg.kd,
         "torque_limit": env_cfg.torque_limit,
         "action_scale": env_cfg.action_scale,
+        "action_scale_vec": list(env_cfg.action_scale_12),
         "joint_names": list(JOINT_NAMES),
         "default_dof_pos": list(DEFAULT_DOF_POS),
         "dof_pos_lower": list(DOF_POS_LOWER),

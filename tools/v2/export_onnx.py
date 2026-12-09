@@ -138,6 +138,7 @@ def main():
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--out", default="deploy_cpp/models/a1_policy.onnx")
     ap.add_argument("--samples", type=int, default=1000)
+    ap.add_argument("--extra-terrain", default="", help="Optional single-lane Sim2Sim XML, e.g. slope:5 or stair:5")
     args = ap.parse_args()
 
     import onnxruntime as ort
@@ -171,13 +172,20 @@ def main():
         DEFAULT_ASSETS,
         out_onnx.parent,
         sim_dt=float(pcfg.get("sim_dt", 0.002)),
-        # The deployment target is ALWAYS flat ground: main.cpp spawns the robot
-        # at (0, 0, 0.28) and drives it straight ahead, so a curriculum terrain
-        # (311 box geoms) would spawn it inside a lane and wedge it after ~5.5 m.
-        # Training terrain must not leak into the deploy XML.
         terrain="flat",
         iterations=100,
+        filename="a1_sim2sim.xml",
     )
+    if args.extra_terrain:
+        safe_tag = args.extra_terrain.replace(":", "_l")
+        write_sim2sim_xml_bundle(
+            DEFAULT_ASSETS,
+            out_onnx.parent,
+            sim_dt=float(pcfg.get("sim_dt", 0.002)),
+            terrain=args.extra_terrain,
+            iterations=100,
+            filename=f"a1_sim2sim_{safe_tag}.xml",
+        )
 
     rng = np.random.default_rng(2026)
     test_x = rng.normal(0.0, 0.5, size=(args.samples, flat_dim)).astype(np.float32)

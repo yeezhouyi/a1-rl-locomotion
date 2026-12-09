@@ -216,7 +216,7 @@ int main(int argc, char** argv) {
       last_action = action;
 
       for (int j = 0; j < 12; ++j) {
-        latest_q_des[j] = Clamp(cfg.default_dof_pos[j] + cfg.action_scale * action[j],
+        latest_q_des[j] = Clamp(cfg.default_dof_pos[j] + cfg.action_scale_vec[j] * action[j],
                                 cfg.dof_pos_lower[j], cfg.dof_pos_upper[j]);
       }
 

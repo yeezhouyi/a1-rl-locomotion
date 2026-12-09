@@ -170,7 +170,8 @@ def main():
 
     sc = cfg["obs_scales"]
     kp, kd = float(cfg["kp"]), float(cfg["kd"])
-    tau_lim, act_scale = float(cfg["torque_limit"]), float(cfg["action_scale"])
+    tau_lim = float(cfg["torque_limit"])
+    act_scale = np.array(cfg.get("action_scale_vec", [cfg["action_scale"]] * 12), dtype=np.float32)
     push_steps = {int(round(t_p / sim_dt)) for t_p in (5.0, 10.0, 15.0, 20.0, 25.0)}
     push_banner_ttl = 0
     frame_idx = 0

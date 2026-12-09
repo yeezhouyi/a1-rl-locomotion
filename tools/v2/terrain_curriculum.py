@@ -150,3 +150,71 @@ def lane_spawn_xy(family, level):
     x0 = family.astype(jp.float32) * FAMILY_SPACING_X + 0.3
     y0 = (level.astype(jp.float32) - (NUM_LEVELS - 1) / 2.0) * LANE_SPACING_Y
     return x0, y0
+
+
+def append_single_lane_geoms(world: ET.Element, family: int, level: int) -> int:
+    """Append a single terrain lane (stairs/slope/discrete) centered at x>=1.2, y=0.0
+    for cross-engine CPU MuJoCo C++17 Sim2Sim verification (spawn at (0, 0, 0.28)).
+    """
+    fam = int(max(0, min(NUM_FAMILIES - 1, family)))
+    lvl = int(max(0, min(NUM_LEVELS - 1, level)))
+    count = 0
+
+    def add_box(name, x, y, z, sx, sy, sz, rgba, euler=None):
+        nonlocal count
+        attrs = dict(
+            name=name,
+            type="box",
+            pos=f"{x:.4f} {y:.4f} {z:.4f}",
+            size=f"{sx:.4f} {sy:.4f} {sz:.4f}",
+            contype="1",
+            conaffinity="0",
+            condim="3",
+            friction="1.0 0.02 0.01",
+            margin="0",
+            rgba=rgba,
+        )
+        if euler is not None:
+            attrs["euler"] = euler
+        ET.SubElement(world, "geom", **attrs)
+        count += 1
+
+    half_w = LANE_WIDTH * 0.5
+    x0, y0 = 0.0, 0.0
+    if fam == 0:  # Stairs
+        riser, tread = stair_params(lvl)
+        x_start = x0 + 1.2
+        for i in range(STAIR_NUM_STEPS):
+            h = (i + 1) * riser
+            cx = x_start + (i + 0.5) * tread
+            add_box(f"st_l{lvl}_u{i}", cx, y0, h * 0.5, tread * 0.5, half_w, h * 0.5, "0.30 0.52 0.72 1")
+        summit_h = STAIR_NUM_STEPS * riser
+        summit_len = 1.0
+        summit_x = x_start + STAIR_NUM_STEPS * tread + summit_len * 0.5
+        add_box(f"st_l{lvl}_top", summit_x, y0, summit_h * 0.5, summit_len * 0.5, half_w, summit_h * 0.5, "0.45 0.68 0.80 1")
+        down_start = x_start + STAIR_NUM_STEPS * tread + summit_len
+        for i in range(STAIR_NUM_STEPS):
+            h = (STAIR_NUM_STEPS - i) * riser
+            cx = down_start + (i + 0.5) * tread
+            add_box(f"st_l{lvl}_d{i}", cx, y0, h * 0.5, tread * 0.5, half_w, h * 0.5, "0.30 0.52 0.72 1")
+    elif fam == 1:  # Slopes
+        ang = slope_angle_rad(lvl)
+        run = 2.4
+        peak_h = run * math.tan(ang)
+        thickness = 0.06
+        half_len = math.hypot(run, peak_h) * 0.5
+        x_up = x0 + 1.2 + run * 0.5
+        z_mid = peak_h * 0.5 - thickness * math.cos(ang)
+        add_box(f"sl_l{lvl}_up", x_up, y0, z_mid, half_len, half_w, thickness, "0.36 0.62 0.42 1", f"0 {-ang:.5f} 0")
+        top_x = x0 + 1.2 + run + 0.6
+        add_box(f"sl_l{lvl}_top", top_x, y0, peak_h * 0.5, 0.6, half_w, peak_h * 0.5, "0.50 0.74 0.48 1")
+        x_dn = x0 + 1.2 + run + 1.2 + run * 0.5
+        add_box(f"sl_l{lvl}_dn", x_dn, y0, z_mid, half_len, half_w, thickness, "0.36 0.62 0.42 1", f"0 {ang:.5f} 0")
+    else:  # Discrete
+        amp = discrete_amp_m(lvl)
+        block_dx = 0.60
+        for b in range(10):
+            h = amp * (1.0 if (b % 2 == 0) else 0.45)
+            cx = x0 + 1.2 + (b + 0.5) * block_dx
+            add_box(f"ob_l{lvl}_b{b}", cx, y0, h * 0.5, block_dx * 0.48, half_w, h * 0.5, "0.68 0.52 0.34 1")
+    return count

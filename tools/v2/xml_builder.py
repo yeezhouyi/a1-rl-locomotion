@@ -83,6 +83,13 @@ def build_a1_v2_xml(
     if terrain == "curriculum":
         from tools.v2.terrain_curriculum import append_curriculum_geoms
         append_curriculum_geoms(world)
+    elif ":" in terrain:
+        from tools.v2.terrain_curriculum import append_single_lane_geoms
+        fam_name, lvl_str = terrain.split(":", 1)
+        fam_map = {"stair": 0, "stairs": 0, "slope": 1, "slopes": 1, "discrete": 2}
+        if fam_name not in fam_map:
+            raise ValueError(f"Unknown single-lane terrain family: {fam_name}")
+        append_single_lane_geoms(world, fam_map[fam_name], int(lvl_str))
 
     for geom in root.iter("geom"):
         geom.set("margin", "0")
@@ -144,6 +151,7 @@ def write_sim2sim_xml_bundle(
     sim_dt: float = 0.002,
     terrain: str = "flat",
     iterations: int = 100,
+    filename: str = "a1_sim2sim.xml",
 ) -> Path:
     """Materialize a1_sim2sim.xml + mesh assets/ for deploy_cpp/src/main.cpp."""
     out_dir = Path(out_dir)
@@ -156,7 +164,7 @@ def write_sim2sim_xml_bundle(
         ls_iterations=50,
         meshdir="assets",
     )
-    xml_out = out_dir / "a1_sim2sim.xml"
+    xml_out = out_dir / filename
     xml_out.write_text(xml_str, encoding="utf-8")
 
     dst_assets = out_dir / "assets"

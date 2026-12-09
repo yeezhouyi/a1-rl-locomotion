@@ -31,6 +31,7 @@ int main() {
     out << "  dof_vel: 0.05\n";
     out << "  action: 1.25  # nested action scale\n";
     out << "  obs_clip: 10.0\n";
+    out << "action_scale_vec: [0.30, 0.70, 0.75, 0.30, 0.70, 0.75, 0.30, 0.70, 0.75, 0.30, 0.70, 0.75]\n";
     out << "default_dof_pos: [0.0, 0.9, -1.8, 0.0, 0.9, -1.8, 0.0, 0.9, -1.8, 0.0, 0.9, -1.8]\n";
   }
 
@@ -46,6 +47,10 @@ int main() {
   assert(std::fabs(cfg.scale_action - 1.25f) < 1e-6f);
   assert(std::fabs(cfg.default_dof_pos[1] - 0.9f) < 1e-6f);
   assert(std::fabs(cfg.default_dof_pos[2] - (-1.8f)) < 1e-6f);
+  assert(cfg.has_action_scale_vec);
+  assert(std::fabs(cfg.action_scale_vec[0] - 0.30f) < 1e-6f);
+  assert(std::fabs(cfg.action_scale_vec[1] - 0.70f) < 1e-6f);
+  assert(std::fabs(cfg.action_scale_vec[2] - 0.75f) < 1e-6f);
 
   std::cout << "test_policy_config PASSED\n";
   return 0;

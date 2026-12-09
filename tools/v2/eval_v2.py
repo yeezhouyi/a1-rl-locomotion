@@ -169,6 +169,8 @@ def main():
         history_len=int(pcfg.get("history_len", 6)),
         kp=float(pcfg.get("kp", 30.0)),
         kd=float(pcfg.get("kd", 0.8)),
+        action_scale=float(pcfg.get("action_scale", 0.5)),
+        action_scale_vec=tuple(float(v) for v in pcfg.get("action_scale_vec", ())),
         impl=args.impl,
     )
     env_cfg.dr.enabled = False
