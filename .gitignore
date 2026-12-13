@@ -1,5 +1,5 @@
 .venv/
-.venv-gpu/
+.venv-gpu
 .workbuddy/
 *.mp4
 *.zip
@@ -8,3 +8,4 @@ __pycache__/
 .pytest_cache/
 outputs/
 assets/unitree_a1/
+deploy_cpp/build/

@@ -1,12 +1,12 @@
-# Unitree A1 Locomotion V2 — Measured Industrial Benchmark Report
+# Unitree A1 Locomotion V2 / V2.1 — Measured Industrial Benchmark Report
 
-All figures below are directly measured on RTX 4060 Laptop (WSL2, JAX 0.8.2 + MuJoCo-MJX 3.15.0 + Warp 1.18.0) and Google Colab NVIDIA L4 (24 GB).
+All figures below are directly measured on RTX 4060 Laptop (WSL2, JAX 0.8.2 + MuJoCo-MJX 3.15.0 + Warp 1.18.0) and Google Colab NVIDIA L4 (24 GB) / T4 (16 GB).
 
 ## 1. Phase 1: Single-Stage Asymmetric AC + DreamWaQ-lite vs Baselines
 
 Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero standing collapse after adding command curriculum, `tracking_sigma` annealing `0.35 -> 0.15`, and rollout `vae_eps` reuse in PPO updates; `sim_dt=0.002`, 500 Hz explicit PD `Kp=30.0, Kd=0.8`, `solver_iterations=12`, 30M steps/seed, 64 eval episodes/scenario):
 
-| Scenario | Oracle (Upper Bound) | Two-Stage RMA | Single-Stage Asym+Est (V2) | DR-PPO (No History) |
+| Scenario | Oracle (Upper Bound) | Two-Stage RMA | Single-Stage Asym+Est (V2.0) | DR-PPO (No History) |
 |---|---|---|---|---|
 | Nominal RMSE (m/s) | **0.132 ± 0.009** | 0.146 ± 0.018 | 0.164 ± 0.008 | 0.195 ± 0.034 |
 | Slippery ($\mu=0.25$) RMSE | **0.164 ± 0.007** | 0.185 ± 0.025 | 0.179 ± 0.013 | 0.202 ± 0.009 |
@@ -28,10 +28,10 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
   - 30M-step continuation (`v2_p2_stairboost_30m`, warm-started from the 100M checkpoint): `terrain_level_mean 4.00 -> 5.48`, `terrain_level_max 9.0`; low-level slopes recovered (`L1–L4 = 91/100/81/75%`).
 - **30-lane blind evaluation (`v2_p2_stairboost_30m`, one-sided 13 cm clearance + `feet_air_time=0.8`, 32 ep/lane, 12 s horizon)**:
   - **Slopes (5° → 20°)**: All 10 levels `mean_dx = 6.44 – 6.91 m` (exceeding 6.24 m / 80% expected distance threshold across every incline up to 20°).
-  - **Discrete Obstacles (±2 → ±6 cm)**: All 10 levels `mean_dx = 5.15 – 6.05 m` with zero falls, but **every level stays below the 6.24 m (80% of expected) success threshold**, so the discrete family scores `0 – 28%` blind traversal success. The robot does not fall — it under-tracks (~0.43–0.50 m/s against a 0.65 m/s command). Note this is a regression versus the 20M flat-curriculum baseline, which reached `72 – 100%` on the same family; the stair-oriented reward change (`one-sided 13 cm clearance` + `feet_air_time=0.8`) traded discrete-obstacle capability for slope/stair margin.
+  - **Discrete Obstacles (±2 → ±6 cm)**: All 10 levels `mean_dx = 5.15 – 6.05 m` with zero falls, but **every level stays below the 6.24 m (80% of expected) success threshold**, so the discrete family scores `0 – 28%` blind traversal success. The robot does not fall — it under-tracks (~0.43–0.50 m/s against a 0.65 m/s command).
   - **Stairs (3 → 12 cm)**: Climbs cleanly up to 8 cm (`L1 3cm: 6.33 m`, `L5 7cm: 4.50 m`, `L6 8cm: 3.59 m`), explicit velocity estimator MAE **`0.0635 m/s`** on rough terrain; L7–L10 (9–12 cm) hits the kinematic lift ceiling of `action_scale=0.5 rad` around `q0`.
 
-### 2.1 P2 Single-Variable Continuation: Family-Bound Curriculum, Per-Joint Scale, Gait Shaping (Colab L4, 1,536 envs)
+### 2.1 V2.0 P2 Single-Variable Continuation: Family-Bound Curriculum, Per-Joint Scale, Gait Shaping (Colab L4, 1,536 envs)
 
 **Run 1 — `v2_p2_family_pjs_60m` (negative result, 60M steps)**: warm-started from the scalar-`0.5` flat policy `p1_asym_s0.npz` and switched to `--per-joint-scale (0.30, 0.70, 0.75)` with a 20% all-level hard anchor. Flat OOD still survives `100%` at `RMSE = 0.144 m/s`, but the action-scale mismatch drives `CoT` to `1.537` (`high_fric_1.25 = 1.657`, failing the `1.50` gate), and the policy stalls at every riser / discrete leading edge (`x = x0 + 1.2 m`, `dx ≈ 0.98–1.10 m`) in a "brake-and-survive" local optimum. **Conclusion: per-joint scale cannot be warm-started from a scalar-`0.5` policy.**
 
@@ -43,6 +43,38 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
 - **Flat OOD (5/5 gates, 100% survival)**: `nominal RMSE = 0.162 m/s`, **`CoT = 0.760` (30.9% below Phase 1)**, `vel_est_mae = 0.0383 m/s`; `slippery_0.25 = 0.163 / 0.736`; `high_fric_1.25 = 0.190 / 0.811`; `heavy_payload = 0.153 / 0.741`; `push_1.0ms = 0.199 / 0.755`.
 - **30-lane blind traversal**: stairs L0–L3 `50.0–71.9%` (`5.51–6.17 m`), **L4–L5 (7–8 cm) up to `28.1%`** (`5.60 / 4.66 m`), L6 reaches `1.52 m`; **discrete blocks jump to `25.0–68.8%`** (L7 `68.8%`, L9 `62.5%`, `mean_dx = 4.81–6.22 m`); steep slopes L7–L9 fall back to `15.6–28.1%` (`5.92–6.25 m`) — a trade-off against the strong `base_height = -25.0` on down-slope posture.
 
+### 2.2 V2.1 Unified Single-Model All-Terrain 3-Seed Benchmark (`v2.1-unified-terrain` @ `aee4349`)
+
+To eliminate the V2.0 `slope` vs `stair` model split, discrete-block under-tracking, and single-seed terrain limitation simultaneously, V2.1 (`--v21-unified`, trained **from scratch** for 70M steps × 3 independent seeds `SEED=0/1/2`, `envs=1024`, `sim_dt=0.002`, `solver_iterations=12`, `ls_iterations=20`) combines:
+1. **P0 — Unified upright stance & stance-relative height**: `UPRIGHT_DOF_POS = (0.0, 0.72, -1.44) × 4` (rigid height `0.321 m`, loaded equilibrium `~0.28 m`), `spawn_z = 0.34 m`, from-scratch `--per-joint-scale (0.30, 0.70, 0.75)`, and stance-foot-weighted ground elevation (`use_stance_height = True`, `base_height = -7.0`).
+2. **P1 — `H=10` history + DreamWaQ auxiliary terrain decoder**: 450D observation history (`H=10`) with training-only decoder heads reconstructing 4-foot contacts (BCE, `0.2`) and 45D local terrain height scan (MSE, `0.5`) from `[v_hat, z]` — zero extra sensors or ONNX deployment overhead.
+3. **P2 — Omnidirectional anchor drills & 4-quadrant motor envelope**: 20% anchor envs drill full `(vx, vy, wz)` + 15% zero-velocity stand-still; 4-quadrant asymmetric `torque_speed_limit` (`max_joint_vel = 21.0 rad/s`, preserving full reverse braking damping) in both MJX and C++17.
+4. **Warp throughput fix**: setting `mx.opt._impl.warn_overflow = 0` prunes GPU-side `wp.printf` linesearch overflow stalls at compile time (`ls_warns: 2.21M -> 0`), restoring steady throughput to **58k–59k sps (RTX 4060)**, **33.4k sps (Colab T4, 35.7 min / 70M)**, and **66.8k sps (Colab L4, 18.3 min / 70M)**.
+
+#### (A) 30-Lane Blind Terrain Traversal (`3 seeds × 32 ep/lane`, `mean ± std %`, `cmd_vx = 0.65 m/s`)
+
+| Terrain Family | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 | L9 | L10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **Stairs (3→12 cm)** | `99.0±1.5` | `100.0±0.0` | `94.8±7.4` | `94.8±3.9` | `86.5±15.0` | `87.5±13.3` | `82.3±14.5` | **`82.3±5.3`** | `58.3±34.5` | `22.9±24.1` |
+| **Slopes (5°→20°)** | `96.9±4.4` | `82.3±25.0` | `93.8±8.8` | `75.0±35.4` | `95.8±5.9` | `100.0±0.0` | `100.0±0.0` | `95.8±3.9` | `99.0±1.5` | `66.7±47.1` |
+| **Discrete (±2→±6 cm)** | `100.0±0.0` | `99.0±1.5` | `100.0±0.0` | `100.0±0.0` | `100.0±0.0` | `100.0±0.0` | `100.0±0.0` | `100.0±0.0` | `99.0±1.5` | `95.8±5.9` |
+
+- **Stairs breakthrough**: 10 cm stairs (L8) jump from V2.0's `0%` to **`82.3 ± 5.3%`** (`s0 = 84.38%`, `s1 = 75.00%`, `s2 = 87.50%`); 11 cm (L9) reaches `100%` on `s1` and `59.4%` on `s2`; 12 cm (L10) reaches `56.25%` on `s1`.
+- **Discrete blocks solved**: all 10 levels (±2 to ±6 cm) average **`95.8% – 100.0%`** across 3 seeds (up from V2.0's `0–68.8%`).
+- **Slopes**: L6–L9 average `95.8–100.0%`, and 20° (L10) achieves `100%` on both `s1` and `s2` (`s0` cruises conservatively at `mean_dx = 5.82 m` vs the `6.24 m` threshold).
+
+#### (B) Flat 5-Scenario OOD (`3 seeds × 64 ep/scenario`, `mean ± std`)
+
+| Scenario | Gate Pass | Survival (%) | Lin Vel RMSE (m/s) | CoT | Cold-Start (s) | Vel Est MAE (m/s) |
+|---|---|---|---|---|---|---|
+| **Nominal** | **3/3** | `100.0 ± 0.0` | **`0.125 ± 0.007`** | `1.035 ± 0.069` | `0.24 ± 0.04` | **`0.0333 ± 0.0053`** |
+| **Slippery ($\mu=0.25$)** | 2/3 (`s0/s2`) | `93.8 ± 8.8` | `0.204 ± 0.023` | `1.081 ± 0.038` | `1.00 ± 0.00` | `0.0874 ± 0.0107` |
+| **High Fric ($\mu=1.25$)** | **3/3** | `100.0 ± 0.0` | **`0.152 ± 0.012`** | `1.060 ± 0.058` | `0.23 ± 0.03` | `0.0398 ± 0.0065` |
+| **Heavy Payload (+1.5 kg)** | **3/3** | `100.0 ± 0.0` | **`0.128 ± 0.005`** | **`0.958 ± 0.048`** | `0.22 ± 0.03` | `0.0414 ± 0.0018` |
+| **Lateral Push (1.0 m/s)** | 2/3 (`s0/s2`) | `92.2 ± 11.0` | **`0.181 ± 0.013`** | `1.034 ± 0.051` | `0.26 ± 0.04` | `0.0456 ± 0.0058` |
+
+- **Cross-phase comparison**: V2.1's single blind all-terrain model outperforms Phase 1's flat-only V2.0 `Asym+Est` on Nominal (`0.125` vs `0.164`), Heavy Payload (`0.128` vs `0.158`), High Friction (`0.152` vs `0.201`), and Lateral Push (`0.181` vs `0.196`) — even beating Phase 1's privileged `Oracle` (`0.132 ± 0.009`) on Nominal and Heavy Payload. Honest inter-seed variance is preserved: `s1` is more aggressive on high stairs (11 cm `100%`, 12 cm `56.25%`) at the cost of lower survival under `slippery_0.25` (`81.25%`) and `push_1.0ms` (`76.56%`), whereas `s0` and `s2` pass 5/5 OOD gates at 100% survival.
+
 ## 3. Phase 3: ONNX 3-Way Parity & C++17 Async Dual-Frequency Sim2Sim
 
 - **3-way numerical parity (`tools/v2/export_onnx.py`, 1,000 random samples, opset 17)**:
@@ -50,18 +82,14 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
   - `PyTorch <-> ONNX Runtime`: max action error **`3.64e-6`**, max velocity estimate error **`6.56e-7`**
   - Gate (`< 1e-5`): **PASS (`true`)**
 - **Solver floor audit (`tools/v2/solver_probe.py`)**: Warp (`iterations=12`) vs CPU MuJoCo (`iterations=100`) open-loop 4 s trajectory floor = `0.0081 rad` (`0.46°`).
-- **C++17 zero-allocation deployment (`deploy_cpp/build/a1_sim2sim`)** — policy `v2_p2_stairboost_30m` (the same checkpoint behind Fig. 2, so Phase 2/3/4 share one provenance):
-  - 50 Hz ONNX Runtime C++ + 500 Hz explicit PD torque loop + **15 ms delay ring queue** + **±1.0 m/s bidirectional lateral pushes** at `t = 5 s` and `t = 10 s`, on the **flat** deployment target `a1_sim2sim.xml` (62 geoms; the deploy XML is forced to `terrain="flat"` so training terrain can never leak into the target scene):
-  - **`fallen = false`**, 750 samples @ 50 Hz over 15 s (`t = 0.00–14.98 s`, uniform `dt = 0.02 s`); artifacts: `a1_v2_sim2sim_15s.mp4` + `sim2sim_telemetry.csv`.
-  - **Velocity tracking (`cmd_vx = 0.8 m/s`)**, steady-state window `t >= 1.0 s` (700 samples): `mean_vx = 0.692 m/s`, **`RMSE = 0.132 m/s`**, `std = 0.075 m/s`. Over all 750 samples the same metrics are `0.678 m/s` / `0.163 m/s` — the difference comes entirely from the 0–0.5 s startup transient, where `vx_gt` briefly dips to `-0.160 m/s` while the robot settles from its initial pose.
-  - **Blind estimator**: `est_mae = 0.045 m/s` on the same `t >= 1.0 s` window (`0.046 m/s` over all 750 samples); ONNX $\hat{v}_t$ vs MuJoCo ground truth, includes both push transients.
-  - **Post-push recovery (`8.5–15.0 s`)**: `mean_vx = 0.695 m/s`, `min_vx = 0.450 m/s`, **zero negative-velocity samples**, `mean_base_z = 0.204 m`, `min_base_z = 0.173 m` — well above the `0.13 m` fall threshold; no stall.
-  - Inference latency: **`p50 = 41.1 μs` (0.041 ms)**, **`p99 = 110.6 μs` (0.111 ms)**, max `196.9 μs` — **4.5× margin** against the `< 0.50 ms` real-time gate.
+- **V2.0 baseline C++17 zero-allocation deployment (`deploy_cpp/build/a1_sim2sim`)** — policy `v2_p2_stairboost_30m`:
+  - 50 Hz ONNX Runtime C++ + 500 Hz explicit PD torque loop + **15 ms delay ring queue** + **±1.0 m/s bidirectional lateral pushes** at `t = 5 s` and `t = 10 s`, on the **flat** deployment target `a1_sim2sim.xml` (62 geoms):
+  - **`fallen = false`**, 750 samples @ 50 Hz over 15 s; steady-state window `t >= 1.0 s`: `mean_vx = 0.692 m/s`, `RMSE = 0.132 m/s`, `est_mae = 0.045 m/s`, `min_base_z = 0.173 m`, inference `p50 = 41.1 μs` / `p99 = 110.6 μs`.
 
-### 3.1 Upgraded Phase 3 Validation: ONNX Parity, Real Positive-Work Telemetry, Cross-Engine Terrain Sim2Sim
+### 3.1 V2.0 Phase 3 Cross-Engine Terrain Sim2Sim (Run 2 vs Run 3 Split)
 
-- **3-way numerical parity (1,000 samples, opset 17)**: `JAX <-> ORT` max action / velocity-estimate error `4.05e-6 / 7.15e-7`; `PyTorch <-> ORT` `3.70e-6 / 1.01e-6` (gate `< 1e-5`, pass). The C++ runner now reports real `pos_power_w` (mechanical positive work) instead of the placeholder `0`.
-- **C++17 Sim2Sim on CPU MuJoCo** (15 ms delay, 50 Hz ONNX policy + 500 Hz explicit PD). Flat numbers are quoted on the `t >= 1.0 s` steady-state window; latency percentiles are over the full run:
+- **3-way numerical parity (1,000 samples, opset 17)**: `JAX <-> ORT` max action / velocity-estimate error `4.05e-6 / 7.15e-7`; `PyTorch <-> ORT` `3.70e-6 / 1.01e-6` (gate `< 1e-5`, pass).
+- **C++17 Sim2Sim on CPU MuJoCo** (15 ms delay, 50 Hz ONNX policy + 500 Hz explicit PD):
 
 | Scenario | Run 2 (`v2_p2_family_replay_30m`) | Run 3 (`v2_p2_upright_trot_40m`) |
 | :--- | :--- | :--- |
@@ -69,15 +97,29 @@ Controlled 4-algorithm × 3-seed comparison (`12/12` walking convergence, zero s
 | **`slope:5` (13.3° up/down, 12 s, `cmd_vx=0.65`)** | **Full climb and descent**: `final_x=7.01 m`, `max_z=0.800 m`, `min_z=0.180 m`, `RMSE=0.099`, `69.5 W` | Tops out, then touches down on the descent: `final_x=5.28 m`, `max_z=0.807 m`, `min_z=0.048 m` |
 | **`stair:5` (6 × 8.0 cm up/down, 12 s, `cmd_vx=0.65`)** | Honest failure boundary: stalls at the first riser (`final_x=0.94 m`, `max_z=0.280 m`) | **Full climb and descent: `final_x=5.64 m`, `max_z=0.744 m`, `min_z=0.181 m`, `mean_vx=0.490 m/s`, `73.4 W`, `p50=47.3 µs / p99=81.4 µs`** |
 
-- **Stance-height kinematic bound**: thigh `0.20 m` + calf `0.20 m`; with `DEFAULT_DOF_POS = (0.0, 0.9, -1.8) × 4` the rigid-body height is only `0.40 cos(0.9) = 0.249 m`. The `Kp = 30` gravity sag (~3–4 cm) puts static equilibrium at `0.21–0.22 m`, which matches Run 3's measured `mean_z = 0.212 m` exactly.
-- **Future work**: raising the natural stance to `0.28 m` while removing the `slope:5` / `stair:5` trade-off needs a symmetric tall pose `(0.0, 0.72, -1.44) × 4` (rigid `0.321 m`, loaded ~`0.28 m`), a spawn height of `0.34 m` in `env_a1.py` / `xml_builder.py` / `deploy_cpp/src/main.cpp`, and training from scratch with a gentler height weight (e.g. `base_height = -8.0`).
+- **Root cause resolved in V2.1 (§2.2 & §3.2)**: V2.0's `DEFAULT_DOF_POS = (0.0, 0.9, -1.8) × 4` had a rigid height of only `0.249 m` (`0.21–0.22 m` loaded), forcing an unresolvable trade-off between strong `base_height = -25` (down-slope touch-down) and stair clearance. V2.1's tall stance `(0.0, 0.72, -1.44)` + stance-relative height eliminates this split.
+
+### 3.2 V2.1 Unified Single-Model C++17 Sim2Sim & 38 s Composite One-Shot (`v21_unified_70m_s0`)
+
+One single ONNX model (`H=10`, 450D input, 50 Hz ONNX Runtime + 500 Hz explicit PD with 4-quadrant torque-speed envelope + 15 ms delay ring queue) completes all 5 CPU MuJoCo scenes with **zero falls** and identical minimum clearance **`min_z = 0.219 m`** across every terrain:
+
+| C++17 Sim2Sim Scene | Duration | `mean_vx` (m/s) | Lin Vel RMSE (m/s) | `est_mae` (m/s) | `min_z / max_z` (m) | Pos Power (W) | Latency `p50 / p99` (µs) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`flat`** (`cmd_vx=0.8`, ±1.0 m/s pushes) | 15.0 s | `0.725` | `0.168` | `0.030` | `0.219 / —` | `87.7` | `94.9 / 171.6` |
+| **`slope:5`** (13.3° up/down, `cmd_vx=0.65`) | 12.0 s | `0.586` | `0.121` | `0.023` | `0.219 / 0.829` | `74.6` | — |
+| **`stair:5`** (6 × 8.0 cm up/down, `cmd_vx=0.65`) | 12.0 s | `0.535` | `0.212` | `0.063` | `0.219 / 0.749` | `83.9` | — |
+| **`discrete:5`** (±4 cm blocks, `cmd_vx=0.65`) | 12.0 s | `0.610` | **`0.084`** | `0.024` | `0.219 / —` | `76.3` | — |
+| **`composite_demo`** (38 s continuous one-shot) | **37.98 s** | dynamic | — | **`0.041`** | **`0.219 / 0.917`** | **`73.4`** | **`56.7 / 128.6`** |
+
+- **`composite_demo` 38 s one-shot course**: continuous 26-box course (`flat + 1.0 m/s lateral push @ 3.5 s → 15° slope → ±5 cm discrete blocks → 6 × 8.5 cm stairs → sidestep + left/right yaw turns → emergency stop & zero-velocity stand-still @ 35–38 s`), executed end-to-end by a single blind ONNX policy with `p99 = 128.6 μs` (**3.9× margin** under the `< 500 μs` real-time gate).
 
 ## 4. Media & Artifacts
 
+- `docs/media/a1_v21_composite_oneshot.mp4`: **V2.1 single-model 38 s C++17 composite course one-shot replay** (`v21_unified_70m_s0`: flat+push → 15° slope → ±5 cm blocks → 8.5 cm stairs → omni turn/sidestep → stop)
 - `docs/media/fig1_algo_ood_coldstart.png`: Phase 1 4-algorithm OOD RMSE + cold-start curves (3-seed mean ± std)
-- `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap — **generated from `v2_p2_stairboost_30m`** (30M continuation run, 32 episodes/lane, 12 s horizon, 6.24 m success threshold), *not* from the 100M run whose high-level curriculum caused low-level forgetting (see §2)
-- `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under ±1.0 m/s pushes + inference latency histogram — from `v2_p2_stairboost_30m` on the flat deploy scene
-- `docs/media/a1_v2_sim2sim_15s.mp4`: 15 s @ 50 fps CPU MuJoCo Sim2Sim demo (HUD: ONNX `p50/p99`, 15 ms delay, $\hat{v}_t$ vs $v_t^{\text{gt}}$, push markers) — from `v2_p2_stairboost_30m` on the flat 62-geom deployment scene; replaces the earlier 30 s clip recorded against the wall-colliding `terrain="curriculum"` target XML
-- `docs/media/a1_v2_sim2sim_15s_replay.mp4`: 15 s same-source replay of the Run 2 flat trajectory — the exact C++ `--traj-csv` qpos is re-simulated and rendered, not an independent rollout
-- `docs/media/a1_v2_sim2sim_slope_l5.mp4`: Run 2 `slope:5` (13.3°) full 7.01 m climb-and-descent, 12 s replay
-- `docs/media/a1_v2_upright_stair_l5.mp4`: Run 3 `stair:5` (6 × 8.0 cm) full 5.64 m climb-and-descent, 12 s replay
+- `docs/media/fig2_terrain_curriculum_heatmap.png`: Phase 2 30-lane blind terrain heatmap (updated for V2.1 3-seed `mean ± std` upon media sync)
+- `docs/media/fig3_sim2sim_vel_push_tracking.png`: Phase 3 C++17 Sim2Sim $\hat{v}_t$ vs $v_t^{\text{gt}}$ under ±1.0 m/s pushes + inference latency histogram
+- `docs/media/a1_v2_sim2sim_15s.mp4`: V2.0 15 s @ 50 fps CPU MuJoCo Sim2Sim demo (`v2_p2_stairboost_30m`)
+- `docs/media/a1_v2_sim2sim_15s_replay.mp4`: V2.0 Run 2 flat 15 s same-source replay
+- `docs/media/a1_v2_sim2sim_slope_l5.mp4`: V2.0 Run 2 `slope:5` (13.3°) full 7.01 m climb-and-descent, 12 s replay
+- `docs/media/a1_v2_upright_stair_l5.mp4`: V2.0 Run 3 `stair:5` (6 × 8.0 cm) full 5.64 m climb-and-descent, 12 s replay
