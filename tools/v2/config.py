@@ -112,6 +112,8 @@ class RewardWeights:
     max_foot_height: float = 0.10
     one_sided_clearance: bool = False  # True via --stair-boost: penalize only under-lifting
     stumble: float = -1.5
+    undesired_contact: float = 0.0  # <0 via --v21-unified: penalize thigh/calf knee ground contact
+    calf_fold: float = 0.0          # <0 via --v21-unified: soft guard against calf over-folding (< -2.20 rad)
     action_rate: float = -0.15
     action_smoothness_2nd: float = -0.05
     torques: float = -0.0002

@@ -128,7 +128,32 @@ def build_a1_v2_xml(
         sensor = ET.SubElement(root, "sensor")
 
     for leg in ("FR", "FL", "RR", "RL"):
+        thigh = world.find(f".//body[@name='{leg}_thigh']")
+        thigh3_geom = thigh.find("geom[@class='thigh3']")
+        if thigh3_geom is not None:
+            thigh3_geom.set("name", f"{leg}_thigh3")
+            ET.SubElement(
+                sensor,
+                "contact",
+                name=f"{leg}_thigh_contact_found",
+                geom1=f"{leg}_thigh3",
+                reduce="mindist",
+                num="1",
+                data="found",
+            )
         calf = world.find(f".//body[@name='{leg}_calf']")
+        calf1_geom = calf.find("geom[@class='calf1']")
+        if calf1_geom is not None:
+            calf1_geom.set("name", f"{leg}_calf1")
+            ET.SubElement(
+                sensor,
+                "contact",
+                name=f"{leg}_calf_contact_found",
+                geom1=f"{leg}_calf1",
+                reduce="mindist",
+                num="1",
+                data="found",
+            )
         foot_geom = calf.find("geom[@class='foot']")
         foot_geom.set("name", f"{leg}_foot")
         ET.SubElement(calf, "site", name=f"{leg}_foot_site", pos="0 0 -0.2", size="0.008", group="5")

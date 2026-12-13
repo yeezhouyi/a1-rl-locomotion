@@ -121,6 +121,14 @@ class A1V2Env:
             ],
             dtype=jp.int32,
         )
+        self.undesired_contact_adrs = jp.array(
+            [
+                int(self.mj_model.sensor_adr[self.mj_model.sensor(f"{leg}_{part}_contact_found").id])
+                for leg in ("FR", "FL", "RR", "RL")
+                for part in ("thigh", "calf")
+            ],
+            dtype=jp.int32,
+        )
 
         self.q0 = jp.array(cfg.default_dof_pos, dtype=jp.float32)
         self.dof_lower = jp.array(DOF_POS_LOWER, dtype=jp.float32)
@@ -343,6 +351,7 @@ class A1V2Env:
             "action_delta": jp.float32(0.0),
             "torque_sat": jp.float32(0.0),
             "stumble": jp.float32(0.0),
+            "undesired_contact": jp.float32(0.0),
         }
 
         return EnvState(
@@ -508,6 +517,7 @@ class A1V2Env:
             axis=-1,
         )
         stumble_flag = jp.any((contacts > 0.5) & (foot_vel_xy > 1.2)).astype(jp.float32)
+        undesired_hits = jp.sum((data.sensordata[self.undesired_contact_adrs] > 0.0).astype(jp.float32))
 
         d1 = action - state.last_action
         d2 = action - 2.0 * state.last_action + state.prev_last_action
@@ -519,6 +529,7 @@ class A1V2Env:
         out_of_limits = jp.maximum(self.soft_lower - q, 0.0) + jp.maximum(q - self.soft_upper, 0.0)
         r_limits = jp.sum(out_of_limits)
         r_pose = jp.sum(jp.square(q - self.q0))
+        r_calf_fold = jp.sum(jp.square(jp.maximum(-2.20 - q[2::3], 0.0)))
         r_stand = jp.sum(jp.square(q - self.q0)) * (1.0 - moving.astype(jp.float32))
 
         bad_orient = g_b[2] > -0.25
@@ -539,6 +550,8 @@ class A1V2Env:
             + rw.trot_gait * r_trot
             + rw.feet_clearance * r_clearance
             + rw.stumble * stumble_flag
+            + rw.undesired_contact * undesired_hits
+            + rw.calf_fold * r_calf_fold
             + rw.action_rate * r_act_rate
             + rw.action_smoothness_2nd * r_act_2nd
             + rw.torques * r_torques
@@ -563,6 +576,7 @@ class A1V2Env:
             "action_delta": jp.linalg.norm(d1),
             "torque_sat": torque_sat,
             "stumble": stumble_flag,
+            "undesired_contact": undesired_hits,
         }
 
         next_state = EnvState(

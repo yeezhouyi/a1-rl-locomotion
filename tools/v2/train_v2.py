@@ -363,6 +363,7 @@ def train_ppo_family(
             train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
             train_info["action_delta"] = jp.mean(step_metrics["action_delta"])
             train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
+            train_info["undesired_contact"] = jp.mean(step_metrics["undesired_contact"])
             lvls_f = env_state.terrain_level.astype(jp.float32)
             non_anchor = (~is_anchor_env).astype(jp.float32)
             train_info["terrain_level_mean"] = jp.sum(lvls_f * non_anchor) / jp.maximum(jp.sum(non_anchor), 1.0)
@@ -583,7 +584,11 @@ def main():
         env_cfg.torque_speed_limit = True
         env_cfg.rewards.use_stance_height = True
         env_cfg.rewards.base_height = -7.0
-        env_cfg.rewards.pose = -0.20
+        env_cfg.rewards.orientation = -5.0
+        env_cfg.rewards.pose = -0.45
+        env_cfg.rewards.stand_still = -2.0
+        env_cfg.rewards.undesired_contact = -2.5
+        env_cfg.rewards.calf_fold = -5.0
         env_cfg.rewards.one_sided_clearance = True
         env_cfg.rewards.max_foot_height = 0.12
         env_cfg.rewards.feet_air_time = 0.45
