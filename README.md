@@ -4,21 +4,21 @@
 
 基于 Unitree A1 仿真模型，研究 **单阶段非对称 Actor-Critic（DreamWaQ 盲走速度与隐式地形表征）、10 级地形课程 3-Seed 复现、C++17 ONNX 双频 Sim2Sim 复合跑道一镜到底部署**（V2 / V2.1），并完整保留早期 **CPU PPO/RMA 与 GPU Brax 基线**（V1）。所有数据均来自实测记录，保留对照实验、三种子方差与已知失败边界。
 
-**V2 / V2.1 入口：[v2.0 Release（ONNX + XML 1 分钟体验）](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.0) · [V2/V2.1 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [V2.1 38s 复合跑道一镜到底](docs/media/a1_v21_composite_oneshot.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
+**V2 / V2.1 入口：[v2.0 Release（ONNX + XML 1 分钟体验）](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.0) · [V2/V2.1 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [V2.1 42s 复合跑道一镜到底](docs/media/a1_v21_composite_oneshot.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
 
 **V1 入口：[▶ 在线演示](https://yeezhouyi.github.io/a1-rl-locomotion/) · [下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
 
-## V2.1 升级：统一全地形单模型（3-Seed 基准 + C++17 38 s 一镜到底）
+## V2.1 升级：统一全地形单模型（自然四足步态 3-Seed 基准 + C++17 42 s 一镜到底）
 
-V2.1（`--v21-unified`，70M 步从零训练 × 3 独立种子 `SEED=0/1/2`）在不增加任何外部传感器的前提下，通过 **高站姿 `(0, 0.72, -1.44)` + 支撑足相对高度（`base_height=-7.0`）+ 从零分关节缩放 `(0.30, 0.70, 0.75)` + `H=10` 历史窗 + 训练期 DreamWaQ 接触/高程隐式解码头 + 四象限力矩-转速包络 + Warp `warn_overflow=0` 零阻塞加速（L4 `66.8k sps` / RTX 4060 `58k sps`）**，彻底终结了 V2.0「坡面 vs 台阶」模型割裂与离散凸台欠速问题：
+V2.1（`--v21-unified`，`147e5ac` / `1804fc9`，70M 步从零训练 × 3 独立种子 `SEED=0/1/2`）在不增加任何外部传感器的前提下，通过 **高站姿 `(0, 0.72, -1.44)` + 支撑足相对高度（`base_height=-7.0`）+ 从零分关节缩放 `(0.30, 0.70, 0.75)` + `H=10` 历史窗 + 训练期 DreamWaQ 接触/高程隐式解码头 + 8 路膝/小腿非足部触地与防过度蜷缩约束（`undesired_contact=-2.5`, `calf_fold=-5.0`）+ 四象限力矩-转速包络 + Warp `warn_overflow=0` 零阻塞加速（Colab L4 `65k sps` / RTX 4060 `58k sps`）**，在实现标准四足脚掌对角小跑步态的同时，彻底终结了 V2.0「坡面 vs 台阶」模型割裂与离散凸台欠速问题：
 
-| 评测维度 | V2.0 基线边界 | V2.1 统一单模型实测（`3 seeds` `mean ± std`） |
+| 评测维度 | V2.0 基线边界 | V2.1 统一单模型实测（`147e5ac`，`3 seeds` `mean ± std`） |
 |---|---|---|
-| **30 赛道盲走：台阶（3→12 cm）** | 单模型最高 8 cm `28.1%`，9–12 cm `0%` | 3–7 cm `86.5–100%`，8 cm `87.5±13.3%`，**10 cm（L8）`82.3±5.3%`**（`s2` 达 `87.5%`），11 cm 最高 `100%`（`s1`） |
-| **30 赛道盲走：离散凸台（±2→±6 cm）** | 欠速导致通过率仅 `0–68.8%` | 全 10 级均值 **`95.8% – 100.0%`**（L1/L3–L8 全部 `100.0±0.0%`） |
-| **30 赛道盲走：斜坡（5°→20°）** | 强高姿惩罚导致下坡触底（`min_z=0.048 m`） | L6–L9 `95.8–100.0%`，20°（L10）`s1/s2` 均 `100%`（全 3 种子均值 `66.7±47.1%`） |
-| **平地 5 场景 OOD（`64 ep/场景`）** | Nominal `0.164±0.008`、Payload `0.158±0.001` | **Nominal `0.125±0.007`**（反超 Phase 1 Oracle `0.132`）、**Payload `0.128±0.005`**（`CoT=0.958`）、High Fric `0.152±0.012`（`3/3` 全过）；Slippery `0.204±0.023`、Push `0.181±0.013`（`s0/s2` 全过，`s1` 存活 `81.3%/76.6%`） |
-| **C++17 ONNX 跨引擎 Sim2Sim（`s0`）** | 平地、斜坡、台阶分属不同模型独立短片 | **单一 ONNX 模型**零跌倒通关 `flat`、`slope:5`、`stair:5`、`discrete:5` 及 **38 s `composite_demo` 复合跑道一镜到底**（平地侧推→15°坡→±5 cm块→8.5 cm阶→转向急停），全场景 `min_z = 0.219 m`，`composite_demo` 推理 **`p50 = 56.7 μs / p99 = 128.6 μs`**、`est_mae = 0.041 m/s`、`73.4 W` |
+| **30 赛道盲走：斜坡（5°→20°）** | 强高姿惩罚导致下坡触底（`min_z=0.048 m`） | **L1–L10 全 10 级 `100.0 ± 0.0%`**（3/3 种子全满通） |
+| **30 赛道盲走：台阶（3→12 cm）** | 单模型最高 8 cm `28.1%`，9–12 cm `0%` | 3–8 cm `99.0–100%`，**10 cm（L8 门控）`99.0 ± 1.8%`（3/3 全过）**，11 cm `92.7±10.0%`，12 cm `80.2±24.3%` |
+| **30 赛道盲走：离散凸台（±2→±6 cm）** | 欠速导致通过率仅 `0–68.8%` | L2–L9 **`100.0 ± 0.0%`**、L10 `99.0±1.8%`；L1 `71.9±48.7%`（`s0/s1=100%`，`s2=15.6%` 异常波动如实保留） |
+| **平地 5 场景 OOD（`64 ep/场景`）** | Nominal `0.164±0.008`、Payload `0.158±0.001` | **15/15 全部通过 Gate**：**Nominal `0.1184±0.0066`**（优于 Phase 1 Oracle `0.132`）、**Payload `0.1161±0.0048`**（`CoT=0.832`）、High Fric `0.1230±0.0043`、Slippery `0.1867±0.0171`（`100%` 存活）、Push `0.1782±0.0015`（`98.96%` 存活） |
+| **C++17 ONNX 跨引擎 Sim2Sim（`s0`）** | 平地、斜坡、台阶分属不同模型独立短片 | **单一自包含 ONNX 模型**（误差 `2.44e-6`）零跌倒通关 `flat`（`RMSE=0.084`）、`slope:5`（`0.058`）、`stair:5`（`0.096`）、`discrete:5`（`0.062`）及 **42 s `composite_demo` 一镜到底**（平地侧推→15°坡→±5 cm块→8.5 cm阶→原地左转→零速急停），全场景 `min_z = 0.309–0.329 m`，42 s 本地 WSL CPU 推理 **`p50 = 22.9 μs / p99 = 73.4 μs`**、`est_mae = 0.038 m/s`、`69.7 W` |
 
 ## V2 架构演进：非对称 AC + 地形课程 + C++17 ONNX Sim2Sim
 
@@ -27,18 +27,18 @@ V2 在不改动 V1 基线（`src/rma_local/`、`tools/gpu_*.py`）的前提下�
 | 阶段 | 核心内容 | 实测结果与边界 |
 |---|---|---|
 | **Phase 1：算法对照** | 45D 本体感知 × `H=6` 历史（270D Actor）+ 显式速度/隐变量估计器（DreamWaQ-lite）+ 108D 特权 Critic，4 算法 × 3 种子对照 | `12/12` 稳定行走；Nominal RMSE：Oracle `0.132±0.009` < RMA `0.146±0.018` < **Asym+Est `0.164±0.008`** < DR-PPO `0.195±0.034` m/s；Asym+Est 全场景 100% 存活、`vel_est_mae = 0.035–0.054 m/s`、`CoT = 1.10`；`H=10` 消融冷启动从 `0.38 s` 降至 `0.20 s` |
-| **Phase 2：10 级地形课程** | 260 个静态 `margin="0"` box 几何体（30 赛道：斜坡 5°–20°、离散凸台 ±2–±6 cm、台阶 3–12 cm）；L4 稳态吞吐 **66k–75k ctrl-steps/s** | V2.0 经历了 100M 低级遗忘与 `Run 2`（过坡卡阶）/`Run 3`（过阶下坡触底）的物理权衡，并验证了 `per-joint-scale` 不可从标量 `0.5` 热启动；**V2.1 从零统一方案（见上表）已在 3 种子上完整攻克**，详见 [docs/v2_results.md](docs/v2_results.md) |
-| **Phase 3：ONNX 与 C++17 部署** | Flax `.npz` → PyTorch → ONNX (`opset 17`) 三方对拍；零堆分配 C++17（50 Hz ONNX + 500 Hz 显式 PD + 四象限力矩-转速包络 + 15 ms 延迟队列 + `±1.0 m/s` 双向侧推） | 1,000 样本三方最大误差 `< 4.1e-6`（`< 1e-5` 门禁通过）；V2.1 单模型 `H=10` 在 38 s `composite_demo` 一镜到底中 **`fallen = false`**，`min_z = 0.219 m`，推理延迟 **`p50 = 56.7 μs / p99 = 128.6 μs`**（`< 500 μs` 门禁 3.9× 余量） |
+| **Phase 2：10 级地形课程** | 260 个静态 `margin="0"` box 几何体（30 赛道：斜坡 5°–20°、离散凸台 ±2–±6 cm、台阶 3–12 cm）；L4 稳态吞吐 **65k–75k ctrl-steps/s** | V2.0 经历了 100M 低级遗忘与 `Run 2`（过坡卡阶）/`Run 3`（过阶下坡触底）的物理权衡，并验证了 `per-joint-scale` 不可从标量 `0.5` 热启动；**V2.1 从零统一方案（见上表）已在 3 种子上完整攻克**，详见 [docs/v2_results.md](docs/v2_results.md) |
+| **Phase 3：ONNX 与 C++17 部署** | Flax `.npz` → PyTorch → 单文件 ONNX (`opset 17`) 三方对拍；零堆分配 C++17（50 Hz ONNX + 500 Hz 显式 PD + 四象限力矩-转速包络 + 15 ms 延迟队列 + `±1.0 m/s` 双向侧推） | 1,000 样本三方最大误差 `2.44e-6`（`< 1e-5` 门禁通过）；V2.1 单模型 `H=10` 在 42 s `composite_demo` 一镜到底中 **`fallen = false`**，`min_z = 0.327 m`，本地 WSL CPU 推理延迟 **`p50 = 22.9 μs / p99 = 73.4 μs`**（`< 500 μs` 门禁 6.8× 余量） |
 
 ### V2 / V2.1 实测图表与视频
 
 ![Phase 1 算法 OOD 泛化与冷启动对照](docs/media/fig1_algo_ood_coldstart.png)
 
-![Phase 2 30 赛道盲走地形热力图](docs/media/fig2_terrain_curriculum_heatmap.png)
+![Phase 2 30 赛道盲走地形热力图（V2.1 147e5ac 3-Seed）](docs/media/fig2_terrain_curriculum_heatmap.png)
 
-![Phase 3 C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与推理延迟](docs/media/fig3_sim2sim_vel_push_tracking.png)
+![Phase 3 C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与推理延迟（V2.1 147e5ac）](docs/media/fig3_sim2sim_vel_push_tracking.png)
 
-- **V2.1 单模型 38 秒复合跑道一镜到底（C++17 同源轨迹回放）**：[a1_v21_composite_oneshot.mp4](docs/media/a1_v21_composite_oneshot.mp4)
+- **V2.1 单模型 42 秒复合跑道一镜到底（C++17 同源轨迹回放）**：[a1_v21_composite_oneshot.mp4](docs/media/a1_v21_composite_oneshot.mp4)
 - V2.0 历史对照录屏与遥测：[平地 15 s 录屏](docs/media/a1_v2_sim2sim_15s.mp4) · [sim2sim_telemetry.csv](docs/media/sim2sim_telemetry.csv) · [平地 15 s 双向侧推回放](docs/media/a1_v2_sim2sim_15s_replay.mp4) · [slope:5 13.3° 上下坡 7.01 m](docs/media/a1_v2_sim2sim_slope_l5.mp4) · [stair:5 8 cm 上下台阶 5.64 m](docs/media/a1_v2_upright_stair_l5.mp4)
 - 完整实验设计、3-Seed 统计窗口与失败边界见 [docs/v2_results.md](docs/v2_results.md)，训练/导出/C++ 编译命令见 [tools/v2/README_V2.md](tools/v2/README_V2.md)。
 
@@ -53,7 +53,7 @@ V2 在不改动 V1 基线（`src/rma_local/`、`tools/gpu_*.py`）的前提下�
 | 部分 | 实现与复用边界 |
 |---|---|
 | V2 / V2.1 非对称 AC 与地形课程 | 独立实现 Flax/JAX 45D×H 盲走策略 + DreamWaQ 速度/接触/局部高程隐式解码器、10 级 box 地形课程、4 算法与 V2.1 统一单模型 3 种子基准及一键 Colab 复现 |
-| V2 / V2.1 C++17 ONNX Sim2Sim | 独立实现 Flax→PyTorch→ONNX 三方对拍导出、零堆分配 C++17 双频（50 Hz / 500 Hz）控制环、四象限力矩-转速包络、15 ms 延迟队列、38 s 复合跑道一镜到底与 CPU MuJoCo 遥测/视频管线 |
+| V2 / V2.1 C++17 ONNX Sim2Sim | 独立实现 Flax→PyTorch→ONNX 三方对拍导出、零堆分配 C++17 双频（50 Hz / 500 Hz）控制环、四象限力矩-转速包络、15 ms 延迟队列、42 s 复合跑道一镜到底与 CPU MuJoCo 遥测/视频管线 |
 | CPU PPO / RMA（V1） | 独立实现PPO/GAE、特权教师、历史适应器、域随机化及固定/零隐变量、打乱历史对照 |
 | GPU PPO（V1） | 复用Brax PPO和Playground任务，适配A1传感器、PD控制、碰撞、资产与独立评估 |
 | 诊断与任务扩展 | 原地站立诊断、奖励配置探索、地形空间覆盖、约束容量及检查点恢复故障修复 |

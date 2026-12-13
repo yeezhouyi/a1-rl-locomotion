@@ -5,6 +5,7 @@ Verifies 3-way numerical parity (JAX/Flax <-> PyTorch <-> ONNX Runtime < 1e-5)
 across 1,000 random observations with full IEEE FP32 precision in JAX.
 """
 import argparse
+import inspect
 import json
 from pathlib import Path
 
@@ -165,15 +166,15 @@ def main():
     flat_dim = int(pcfg["history_flat_dim"])
     dummy = torch.zeros((1, flat_dim), dtype=torch.float32)
 
-    torch.onnx.export(
-        model,
-        (dummy,),
-        str(out_onnx),
+    export_kwargs = dict(
         opset_version=17,
         input_names=["obs_hist"],
         output_names=["action", "vel_est"],
         do_constant_folding=True,
     )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(model, (dummy,), str(out_onnx), **export_kwargs)
 
     (out_onnx.parent / "policy_config.yaml").write_text(
         (run_dir / "policy_config.yaml").read_text(encoding="utf-8"),
