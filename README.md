@@ -8,6 +8,8 @@
 
 **V1 入口：[下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [v1.0-demo 模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
 
+https://github.com/user-attachments/assets/0436f314-6b53-4b60-a4d8-a399daf7f153
+
 ## V2.1 升级：统一全地形单模型（自然四足步态 3-Seed 基准 + C++17 42 s 一镜到底）
 
 V2.1（`--v21-unified`，`147e5ac` / `1804fc9`，70M 步从零训练 × 3 独立种子 `SEED=0/1/2`）在不增加任何外部传感器的前提下，通过 **高站姿 `(0, 0.72, -1.44)` + 支撑足相对高度（`base_height=-7.0`）+ 从零分关节缩放 `(0.30, 0.70, 0.75)` + `H=10` 历史窗 + 训练期 DreamWaQ 接触/高程隐式解码头 + 8 路膝/小腿非足部触地与防过度蜷缩约束（`undesired_contact=-2.5`, `calf_fold=-5.0`）+ 四象限力矩-转速包络 + Warp `warn_overflow=0` 零阻塞加速（Colab L4 `65k sps` / RTX 4060 `58k sps`）**，在实现标准四足脚掌对角小跑步态的同时，彻底终结了 V2.0「坡面 vs 台阶」模型割裂与离散凸台欠速问题：
