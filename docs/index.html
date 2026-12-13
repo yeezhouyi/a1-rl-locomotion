@@ -3,54 +3,95 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="description" content="Unitree A1 强化学习仿真项目：PPO、RMA 核心实现、GPU 并行训练、台阶与坡地评估。">
-  <title>A1 · 强化学习运动控制</title>
+  <meta name="description" content="Unitree A1 V2.1 盲走强化学习运动控制：单阶段非对称 AC（DreamWaQ 隐式地形表征）、30 赛道 3-Seed 基准、零堆分配 C++17 ONNX 双频跨引擎 Sim2Sim 42s 一镜到底。">
+  <title>Unitree A1 · V2.1 全地形盲走 RL 与 C++17 ONNX Sim2Sim</title>
   <style>
     :root{color-scheme:dark;--bg:#101519;--card:#192127;--ink:#eff4f6;--muted:#aebfc8;--accent:#b4ec91;--line:#344149}
     *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 system-ui,-apple-system,"Microsoft YaHei",sans-serif}
     main{max-width:1100px;margin:auto;padding:54px 24px 36px}a{color:var(--accent);text-underline-offset:4px}.eyebrow{color:var(--accent);font-size:13px;letter-spacing:.18em}
-    h1{font-size:clamp(30px,5.5vw,58px);line-height:1.16;margin:18px 0}h2{font-size:23px;margin:0 0 14px}p{margin:0 0 18px}.lead{max-width:820px;color:var(--muted);font-size:18px}
+    h1{font-size:clamp(30px,5.5vw,56px);line-height:1.15;margin:18px 0}h2{font-size:23px;margin:0 0 14px}p{margin:0 0 18px}.lead{max-width:860px;color:var(--muted);font-size:18px}
     .links{display:flex;gap:12px;flex-wrap:wrap;margin:26px 0}.links a{padding:9px 16px;border:1px solid var(--line);border-radius:7px;text-decoration:none}.links a:first-child{background:var(--accent);color:#152018;border-color:var(--accent);font-weight:650}
-    .player{margin:30px 0 14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#080c0e}video{display:block;width:100%;aspect-ratio:16/9}.caption{color:var(--muted);font-size:14px}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:34px 0}
-    .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:23px}.metric{display:block;font-size:32px;line-height:1.25;color:var(--accent);font-weight:650;margin-bottom:10px}.card p{margin:0;color:var(--muted);font-size:14px}
-    section{border-top:1px solid var(--line);padding:28px 0}ul{padding-left:22px;color:var(--muted)}li{margin-bottom:9px}strong{color:var(--ink)}.notice{border-left:3px solid var(--accent);padding:2px 0 2px 18px;color:var(--muted);margin:20px 0}footer{color:var(--muted);font-size:13px;padding-top:24px}
-    @media(max-width:650px){main{padding:32px 18px}.grid{grid-template-columns:1fr;gap:10px}.card{padding:18px}.metric{font-size:28px}}
+    .player{margin:30px 0 14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#080c0e}video{display:block;width:100%;aspect-ratio:16/9}.caption{color:var(--muted);font-size:14px}
+    .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:34px 0}
+    .grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;margin:22px 0}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:22px}.metric{display:block;font-size:28px;line-height:1.25;color:var(--accent);font-weight:650;margin-bottom:8px}.card p{margin:0;color:var(--muted);font-size:14px}
+    .fig{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:0}.fig img{display:block;width:100%;height:auto}.fig figcaption{padding:12px 16px;color:var(--muted);font-size:13.5px;border-top:1px solid var(--line)}
+    section{border-top:1px solid var(--line);padding:30px 0}ul{padding-left:22px;color:var(--muted)}li{margin-bottom:10px}strong{color:var(--ink)}.notice{border-left:3px solid var(--accent);padding:4px 0 4px 18px;color:var(--muted);margin:20px 0}
+    details{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 22px}summary{cursor:pointer;font-weight:650;color:var(--ink)}details[open] summary{margin-bottom:16px}
+    footer{color:var(--muted);font-size:13px;padding-top:24px;border-top:1px solid var(--line)}
+    @media(max-width:860px){.grid{grid-template-columns:repeat(2,1fr)}.grid-2{grid-template-columns:1fr}}
+    @media(max-width:560px){main{padding:32px 18px}.grid{grid-template-columns:1fr;gap:10px}.card{padding:18px}.metric{font-size:25px}}
   </style>
 </head>
 <body><main>
-  <div class="eyebrow">UNITREE A1 / REINFORCEMENT LEARNING / SIMULATION</div>
-  <h1>从强化学习策略<br>到完整地形穿越</h1>
-  <p class="lead">独立实现 CPU PPO / RMA 核心链路，借鉴 MuJoCo Playground 与 Brax 扩展 GPU 并行训练。在 A1 仿真中验证台阶、上下坡、变速停走和转向，并保留对照实验与失败边界。</p>
+  <div class="eyebrow">UNITREE A1 / BLIND RL LOCOMOTION / C++17 ONNX SIM2SIM</div>
+  <h1>单一盲走策略<br>全地形 42 秒一镜到底</h1>
+  <p class="lead">基于 JAX / MJX / Warp 从零实现单阶段非对称 Actor-Critic（DreamWaQ 速度与隐式地形/接触表征）与 10 级地形课程，完成 3-Seed 全地形与 OOD 基准验证，并以零堆分配 C++17（50 Hz ONNX + 500 Hz 显式 PD + 15 ms 延迟队列）在 CPU MuJoCo 跨引擎部署。</p>
   <nav class="links" aria-label="项目链接">
-    <a href="https://github.com/yeezhouyi/a1-rl-locomotion">查看源码</a>
-    <a href="https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo">下载模型与视频</a>
-    <a href="https://github.com/yeezhouyi/a1-rl-locomotion/blob/main/docs/gpu_course_results.md">查看实验报告</a>
+    <a href="https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.1">下载 v2.1 部署包</a>
+    <a href="https://github.com/yeezhouyi/a1-rl-locomotion">GitHub 源码</a>
+    <a href="https://github.com/yeezhouyi/a1-rl-locomotion/blob/main/docs/v2_results.md">完整基准报告</a>
+    <a href="https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb">Colab 一键复现</a>
   </nav>
-  <div class="player"><video controls playsinline preload="metadata" poster="media/slope.jpg" aria-label="A1 地形穿越演示">
-    <source src="https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4" type="video/mp4">
-    您的浏览器不支持视频，请从上方链接下载。
+
+  <div class="player"><video controls playsinline preload="metadata" aria-label="Unitree A1 V2.1 42秒复合跑道一镜到底演示">
+    <source src="media/a1_v21_composite_oneshot.mp4" type="video/mp4">
+    <source src="https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v2.1/a1_v21_composite_oneshot.mp4" type="video/mp4">
+    您的浏览器不支持视频，请从上方 v2.1 Release 下载。
   </video></div>
-  <p class="caption">90 秒 · 720p · 原速回放。四段任务各保留完整 20 秒，画面显示指令与实际速度；控制方式为 PPO 速度策略＋高层航向反馈。</p>
+  <p class="caption">V2.1 单一自包含 ONNX 模型（839 KB，450D 历史输入，无任何外接视觉/雷达）在 C++17 + CPU MuJoCo 中同源回放 42 s 连续 26-box 复合跑道：平地 + 1.0 m/s 侧推 → 15° 上下坡 → ±5 cm 离散凸台 → 6 × 8.5 cm 上下台阶 → 34–38 s 原地左转 → 38–42 s 零速急停。全程零跌倒（<code>min_z = 0.327 m</code>，<code>max_z = 0.993 m</code>，<code>est_mae = 0.038 m/s</code>，<code>69.7 W</code>）。</p>
+
   <div class="grid">
-    <div class="card"><span class="metric">6 × 3.5 cm</span><strong>台阶与缓坡</strong><p>六级真实碰撞台阶，最高 21 cm；上下坡角度 6.84°，最高 24 cm。</p></div>
-    <div class="card"><span class="metric">8 / 8</span><strong>固定地形保留集达标</strong><p>旧模型和专门续训模型在同一航向反馈条件下均达标。小规模单种子结果。</p></div>
-    <div class="card"><span class="metric">1,155</span><strong>CPU 多种子评估回合</strong><p>3 种子 × 7 方法 × 11 场景；另有 432 回合传感器与优化压力测试。</p></div>
+    <div class="card"><span class="metric">100.0%</span><strong>斜坡全 10 级（5°–20°）</strong><p>3-Seed × 32 回合盲测，30/30 赛道全满通，消除 V2.0 下坡触底。</p></div>
+    <div class="card"><span class="metric">99.0 ± 1.8%</span><strong>10 cm 台阶盲爬（L8）</strong><p>3/3 种子通过 85% 门控；11 cm 达 92.7%，12 cm 达 80.2%。</p></div>
+    <div class="card"><span class="metric">15 / 15</span><strong>平地 5 场景 OOD 全通</strong><p>Nominal RMSE 0.1184 m/s（优于 Phase 1 特权 Oracle 0.132），Payload CoT 0.832。</p></div>
+    <div class="card"><span class="metric">22.9 / 73.4 μs</span><strong>C++17 ONNX 延迟 (p50/p99)</strong><p>零堆分配推理（&lt; 500 μs 门控 6.8× 余量），三方数值对拍误差 2.44e-6。</p></div>
   </div>
-  <section><h2>实现了哪些强化学习工作</h2><ul>
-    <li><strong>算法实现：</strong>CPU PPO / GAE、特权教师、历史适应器、域随机化，以及固定/零隐变量、打乱历史对照。</li>
-    <li><strong>训练工程：</strong>复用 Brax PPO 与固定版本 Playground，完成 A1 观测、PD 控制、地形碰撞和检查点恢复适配。RTX 4060 Laptop 上同步 1,024 环境约 31,585 控制步/秒，仅统计仿真 rollout。</li>
-    <li><strong>实验诊断：</strong>粗糙新空间直接迁移 1/8，追加训练后 7/8，仍有一次跌倒；使用固定评估协议与完整轨迹记录分析失败。</li>
-  </ul></section>
-  <section><h2>结果边界</h2>
-    <p class="notice">这是仿真项目，没有真机部署。GPU 策略未加入 RMA 历史适应器；高层反馈读取仿真 yaw / xy，不代表自主导航。CPU 多种子实验尚未证明 RMA 稳定优于基线。</p>
-    <p class="caption">地形达标要求：完整 20 秒、无跌倒或越界、最终 x ≥ 6 m、平面速度向量 RMSE &lt; 0.2 m/s、yaw-rate RMSE &lt; 0.3 rad/s。纯 yaw-rate 开发集仅 4/8 达标；不能把反馈的效果归因于专门续训，也不能声称续训提高地形通过率。视频采用各场景首个达标回合，全部保留集指标已公开。</p>
-    <a href="https://github.com/yeezhouyi/a1-rl-locomotion/tree/main/evidence">查看指标与测量记录 →</a>
+
+  <section>
+    <h2>核心工程与算法突破</h2>
+    <ul>
+      <li><strong>单阶段非对称 AC + DreamWaQ 隐式地形解码：</strong>Actor 仅看 45D 本体感知 × <code>H=10</code> 历史（450D），训练期挂载 4 足触地（BCE）与 45D 局部地形高程（MSE）辅助解码头，推理零额外传感器开销。</li>
+      <li><strong>自然四足步态防作弊约束（<code>147e5ac</code>）：</strong>针对初期 RL 策略出现的后肢“跪走” Reward Hacking，新增 8 路膝/小腿（<code>thigh3</code>/<code>calf1</code>）非足部触地传感器与小腿过度蜷缩惩罚（<code>calf_fold</code>），终期非足触地降至 <code>0.0055–0.0067</code>，同时将 10 cm 台阶与 OOD 指标推向新高。</li>
+      <li><strong>物理引擎与电机建模排障（<code>aee4349</code>）：</strong>定位出对称力矩-转速截断引发的 221 万次 Warp 线搜索溢出打印阻塞，改为四象限非对称力矩-转速包络 + <code>warn_overflow=0</code>，Colab L4 稳态训练吞吐恢复至 ~65k steps/s（单种子 70M 步约 18.7 分钟）。</li>
+      <li><strong>跨引擎 C++17 双频 Sim2Sim（<code>deploy_cpp/</code>）：</strong>Flax → PyTorch → 单文件 ONNX（opset 17）严格三方对拍；C++17 零堆分配 50 Hz 推理 + 500 Hz 显式 PD + 15 ms 延迟环形队列，单地形稳态速度 RMSE 全线低于 <code>0.10 m/s</code>（flat <code>0.084</code> / slope:5 <code>0.058</code> / stair:5 <code>0.096</code> / discrete:5 <code>0.062</code>）。</li>
+    </ul>
   </section>
-  <section><h2>迁移对照视频</h2>
-    <div class="player"><video controls playsinline preload="none" poster="media/stairs.jpg" aria-label="A1 迁移对照演示">
-      <source src="https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_transfer_comparison.mp4" type="video/mp4">
-    </video></div>
-    <p class="caption">旧粗糙地形模型与专门续训模型，在相同高层反馈下比较。该保留集两者均为 8/8；视频不构成等预算算法优势证明。</p>
+
+  <section>
+    <h2>实测基准图表（3-Seed 统计）</h2>
+    <figure class="fig" style="margin-bottom:16px">
+      <img src="media/fig2_terrain_curriculum_heatmap.png" alt="V2.1 30 赛道盲走地形 3-Seed 热力图" loading="lazy">
+      <figcaption>Fig 2：V2.1（<code>147e5ac</code>）3 独立种子 × 30 赛道（32 ep/lane）盲走通过率热力图（mean ± std）。</figcaption>
+    </figure>
+    <div class="grid-2">
+      <figure class="fig">
+        <img src="media/fig3_sim2sim_vel_push_tracking.png" alt="C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与延迟分布" loading="lazy">
+        <figcaption>Fig 3：C++17 ONNX Sim2Sim 盲走速度估计 vs 真值（±1.0 m/s 双向侧推）与推理延迟直方图。</figcaption>
+      </figure>
+      <figure class="fig">
+        <img src="media/fig1_algo_ood_coldstart.png" alt="Phase 1 四算法 OOD 泛化与冷启动对照" loading="lazy">
+        <figcaption>Fig 1：Phase 1 受控 4 算法（Oracle / RMA / Asym+Est / DR-PPO）× 3 种子 OOD 与冷启动收敛对照。</figcaption>
+      </figure>
+    </div>
   </section>
-  <footer>yeezhouyi · 原创代码 MIT；上游代码与机器人资产分别保留其许可证。复跑入口、固定上游版本和实验限制均见仓库 README。</footer>
+
+  <section>
+    <h2>诚实边界与局限</h2>
+    <p class="notice">本项目为纯仿真验证（MJX/Warp 训练 → CPU MuJoCo C++17 Sim2Sim 部署），尚未进行真机实测，亦不包含高层视觉导航。所有 3-Seed 方差与异常点均如实保留。</p>
+    <p class="caption">例如在 30 赛道盲测中，<code>SEED=2</code> 于 Discrete L2–L10 均为 100%，但在最低级 L1（±2 cm）跌至 15.6%（导致 L1 三种子均值为 71.9 ± 48.7%）；完整数据、消融负结果与复现命令见 <a href="https://github.com/yeezhouyi/a1-rl-locomotion/blob/main/docs/v2_results.md">docs/v2_results.md</a>。</p>
+  </section>
+
+  <section>
+    <details>
+      <summary>V1 历史基线归档（CPU PPO/RMA + GPU Brax 90 秒演示）</summary>
+      <p class="caption" style="margin-bottom:14px">早期 V1 阶段包含独立 CPU PPO/RMA 多种子对照（1,155 回合）与 Brax/Playground GPU 地形穿越（6 × 3.5 cm 台阶、6.84° 坡面，PPO 速度策略 + 高层航向反馈）。</p>
+      <div class="player"><video controls playsinline preload="none" poster="media/slope.jpg" aria-label="V1 90秒地形穿越演示">
+        <source src="https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4" type="video/mp4">
+      </video></div>
+      <p class="caption"><a href="https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo">v1.0-demo Release</a> · <a href="https://github.com/yeezhouyi/a1-rl-locomotion/tree/main/evidence">V1 指标与测量记录</a></p>
+    </details>
+  </section>
+
+  <footer>yeezhouyi · 原创代码按 MIT 许可开源；上游代码与 Unitree A1 资产保留其各自许可证。</footer>
 </main></body></html>
