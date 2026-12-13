@@ -1,4 +1,4 @@
-"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2 checkpoints.
+"""OOD Evaluation & Cold-Start Adaptation Benchmark for V2/V2.1 checkpoints.
 
 Functional gate requires survival >= 0.90, lin_vel_rmse <= 0.25 m/s, and CoT <= 1.50;
 mean_action_delta is logged as a continuous reporting metric (not a hard gate).
@@ -13,7 +13,7 @@ import jax.numpy as jp
 import numpy as np
 import yaml
 
-from tools.v2.config import EnvConfig
+from tools.v2.config import DEFAULT_DOF_POS, EnvConfig
 from tools.v2.env_a1 import A1V2Env
 from tools.v2.networks import (
     GaussianActorCritic,
@@ -34,6 +34,10 @@ OOD_SCENARIOS = {
 }
 
 
+def _has_terrain_decoder(params) -> bool:
+    return "dec_terrain_fc0" in params.get("params", {})
+
+
 def _run_actor_from_params(algo: str, params, obs_n, hist_n, priv_n, latent_dim: int):
     if algo == "rma_student":
         adapter = RMAStudentAdapter(latent_dim=latent_dim)
@@ -47,7 +51,11 @@ def _run_actor_from_params(algo: str, params, obs_n, hist_n, priv_n, latent_dim:
         b_out = params["params"]["actor"]["Dense_3"]["bias"]
         return x @ w_out + b_out, None
 
-    model = GaussianActorCritic(algo=algo, latent_dim=latent_dim)
+    model = GaussianActorCritic(
+        algo=algo,
+        latent_dim=latent_dim,
+        terrain_decoder=_has_terrain_decoder(params),
+    )
     out = model.apply(params, obs_n, hist_n, priv_n, jax.random.PRNGKey(0), deterministic=True)
     return out["mean"], out.get("v_hat", None)
 
@@ -169,8 +177,13 @@ def main():
         history_len=int(pcfg.get("history_len", 6)),
         kp=float(pcfg.get("kp", 30.0)),
         kd=float(pcfg.get("kd", 0.8)),
+        torque_limit=float(pcfg.get("torque_limit", 33.5)),
+        torque_speed_limit=bool(pcfg.get("torque_speed_limit", False)),
+        max_joint_vel=float(pcfg.get("max_joint_vel", 21.0)),
         action_scale=float(pcfg.get("action_scale", 0.5)),
         action_scale_vec=tuple(float(v) for v in pcfg.get("action_scale_vec", ())),
+        default_dof_pos=tuple(float(v) for v in pcfg.get("default_dof_pos", DEFAULT_DOF_POS)),
+        spawn_z=float(pcfg.get("spawn_z", 0.30)),
         impl=args.impl,
     )
     env_cfg.dr.enabled = False

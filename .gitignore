@@ -1,5 +1,6 @@
 .venv/
 .venv-gpu/
+.workbuddy/
 *.mp4
 *.zip
 __pycache__/

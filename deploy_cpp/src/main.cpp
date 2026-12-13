@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
   std::string cfg_path = "models/policy_config.yaml";
   std::string csv_path = "sim2sim_telemetry.csv";
   std::string traj_csv_path;
+  std::string cmd_schedule = "constant";
   double delay_ms = 15.0;
   double duration_s = 15.0;
   double cmd_vx = 0.8;
@@ -84,6 +85,7 @@ int main(int argc, char** argv) {
     else if (k == "--config") cfg_path = v;
     else if (k == "--csv") csv_path = v;
     else if (k == "--traj-csv") traj_csv_path = v;
+    else if (k == "--cmd-schedule") cmd_schedule = v;
     else if (k == "--delay-ms") delay_ms = std::stod(v);
     else if (k == "--duration-s") duration_s = std::stod(v);
     else if (k == "--cmd-vx") cmd_vx = std::stod(v);
@@ -134,7 +136,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  d->qpos[0] = 0.0; d->qpos[1] = 0.0; d->qpos[2] = 0.28;
+  d->qpos[0] = 0.0;
+  d->qpos[1] = 0.0;
+  d->qpos[2] = static_cast<double>(cfg.spawn_z);
   d->qpos[3] = 1.0; d->qpos[4] = 0.0; d->qpos[5] = 0.0; d->qpos[6] = 0.0;
   for (int i = 0; i < 12; ++i) d->qpos[qpos_adr[i]] = cfg.default_dof_pos[i];
   mj_forward(m, d);
@@ -164,7 +168,8 @@ int main(int argc, char** argv) {
   }
 
   const int total_low_steps = static_cast<int>(std::lround(duration_s / sim_dt));
-  const int push1_step = static_cast<int>(std::lround(5.0 / sim_dt));
+  const bool is_composite_demo = (cmd_schedule == "composite_demo");
+  const int push1_step = static_cast<int>(std::lround((is_composite_demo ? 3.5 : 5.0) / sim_dt));
   const int push2_step = static_cast<int>(std::lround(10.0 / sim_dt));
 
   std::vector<double> latencies_us;
@@ -178,14 +183,36 @@ int main(int argc, char** argv) {
   for (int step = 0; step < total_low_steps; ++step) {
     const double t_sec = step * sim_dt;
 
-    if (push_mps > 0.0 && (step == push1_step || step == push2_step)) {
-      const double sign = (step == push1_step) ? 1.0 : -1.0;
-      d->qvel[1] += sign * push_mps;
-      push_flag = (step == push1_step) ? 1 : -1;
+    if (push_mps > 0.0) {
+      if (step == push1_step) {
+        d->qvel[1] += push_mps;
+        push_flag = 1;
+      } else if (!is_composite_demo && step == push2_step) {
+        d->qvel[1] -= push_mps;
+        push_flag = -1;
+      }
     }
 
     double lat_us = 0.0;
     if (step % decimation == 0) {
+      double cur_vx = cmd_vx;
+      double cur_vy = cmd_vy;
+      double cur_wz = cmd_wz;
+      if (is_composite_demo) {
+        // One-shot showcase schedule:
+        // 0..30s: traverse flat+push -> 15 deg slope -> +/-5 cm blocks -> 8.5 cm stairs
+        // 30..33s: sidestep + left yaw turn on open finish zone
+        // 33..35s: counter-turn + right sidestep
+        // 35s..end: emergency stop & zero-velocity stand-still
+        if (t_sec >= 35.0) {
+          cur_vx = 0.0; cur_vy = 0.0; cur_wz = 0.0;
+        } else if (t_sec >= 33.0) {
+          cur_vx = 0.0; cur_vy = -0.25; cur_wz = -0.50;
+        } else if (t_sec >= 30.0) {
+          cur_vx = 0.20; cur_vy = 0.25; cur_wz = 0.50;
+        }
+      }
+
       const double g_world[3] = {0.0, 0.0, -1.0};
       const auto g_b = QuatRotateInv(d->qpos + 3, g_world);
       const auto v_gt = QuatRotateInv(d->qpos + 3, d->qvel);
@@ -199,9 +226,9 @@ int main(int argc, char** argv) {
       for (int j = 0; j < 3; ++j) {
         obs[3 + j] = Clamp((g_b[j] + 0.01f * ns * n01(rng)) * cfg.scale_gravity, -cfg.obs_clip, cfg.obs_clip);
       }
-      obs[6] = static_cast<float>(cmd_vx) * cfg.scale_cmd_lin_vel;
-      obs[7] = static_cast<float>(cmd_vy) * cfg.scale_cmd_lin_vel;
-      obs[8] = static_cast<float>(cmd_wz) * cfg.scale_cmd_ang_vel;
+      obs[6] = static_cast<float>(cur_vx) * cfg.scale_cmd_lin_vel;
+      obs[7] = static_cast<float>(cur_vy) * cfg.scale_cmd_lin_vel;
+      obs[8] = static_cast<float>(cur_wz) * cfg.scale_cmd_ang_vel;
       for (int j = 0; j < 12; ++j) {
         const float q = static_cast<float>(d->qpos[qpos_adr[j]]);
         const float dq = static_cast<float>(d->qvel[dof_adr[j]]);
@@ -245,8 +272,12 @@ int main(int argc, char** argv) {
     for (int j = 0; j < 12; ++j) {
       const float q = static_cast<float>(d->qpos[qpos_adr[j]]);
       const float dq = static_cast<float>(d->qvel[dof_adr[j]]);
-      const float tau = Clamp(cfg.kp * (active_q_des[j] - q) - cfg.kd * dq,
-                              -cfg.torque_limit, cfg.torque_limit);
+      float eff_lim = cfg.torque_limit;
+      if (cfg.torque_speed_limit && cfg.max_joint_vel > 0.0f) {
+        const float vel_ratio = Clamp(std::fabs(dq) / cfg.max_joint_vel, 0.0f, 1.0f);
+        eff_lim = cfg.torque_limit * (1.0f - vel_ratio);
+      }
+      const float tau = Clamp(cfg.kp * (active_q_des[j] - q) - cfg.kd * dq, -eff_lim, eff_lim);
       d->ctrl[act_idx[j]] = static_cast<double>(tau);
       const double p_j = static_cast<double>(tau) * static_cast<double>(dq);
       if (p_j > 0.0) step_pos_power_w += p_j;
@@ -264,6 +295,8 @@ int main(int argc, char** argv) {
   std::cout << "Sim2Sim complete | fallen=" << (fallen ? "true" : "false")
             << " | hist_len=" << cfg.history_len
             << " | sim_dt=" << sim_dt
+            << " | spawn_z=" << cfg.spawn_z
+            << " | schedule=" << cmd_schedule
             << " | delay_ms=" << delay_ms
             << " | p50_us=" << p50 << " | p99_us=" << p99
             << " | csv=" << csv_path << "\n";

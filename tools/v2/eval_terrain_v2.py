@@ -1,4 +1,4 @@
-"""Phase 2: Evaluate a V2 policy across all 30 curriculum lanes (3 families x 10 levels).
+"""Phase 2: Evaluate a V2/V2.1 policy across all 30 curriculum lanes (3 families x 10 levels).
 
 Each environment is cleanly placed on its exact (family, level) lane with
 mjx.forward() + recomputed obs / priv_obs / H-frame cold-start obs_hist so the
@@ -22,7 +22,7 @@ from mujoco import mjx
 import numpy as np
 import yaml
 
-from tools.v2.config import EnvConfig
+from tools.v2.config import DEFAULT_DOF_POS, EnvConfig
 from tools.v2.env_a1 import A1V2Env
 from tools.v2.eval_v2 import _run_actor_from_params
 from tools.v2.networks import load_checkpoint_npz, normalize_obs
@@ -60,8 +60,13 @@ def main():
         history_len=int(pcfg.get("history_len", 6)),
         kp=float(pcfg.get("kp", 30.0)),
         kd=float(pcfg.get("kd", 0.8)),
+        torque_limit=float(pcfg.get("torque_limit", 33.5)),
+        torque_speed_limit=bool(pcfg.get("torque_speed_limit", False)),
+        max_joint_vel=float(pcfg.get("max_joint_vel", 21.0)),
         action_scale=float(pcfg.get("action_scale", 0.5)),
         action_scale_vec=tuple(float(v) for v in pcfg.get("action_scale_vec", ())),
+        default_dof_pos=tuple(float(v) for v in pcfg.get("default_dof_pos", DEFAULT_DOF_POS)),
+        spawn_z=float(pcfg.get("spawn_z", 0.30)),
         impl=args.impl,
         terrain="curriculum",
     )
@@ -73,7 +78,7 @@ def main():
     def reset_on_lane(rng_i, fam_i, lvl_i):
         st = env.reset(rng_i)
         sx_i, sy_i = lane_spawn_xy(fam_i, lvl_i)
-        sz_i = env.ground_height_fn(sx_i, sy_i) + 0.30
+        sz_i = env.ground_height_fn(sx_i, sy_i) + env_cfg.spawn_z
         qpos = st.data.qpos.at[0].set(sx_i).at[1].set(sy_i).at[2].set(sz_i)
         qpos = qpos.at[3:7].set(jp.array([1.0, 0.0, 0.0, 0.0], dtype=jp.float32))
         data = mjx.forward(env.mx, st.data.replace(qpos=qpos, qvel=jp.zeros(18, dtype=jp.float32)))

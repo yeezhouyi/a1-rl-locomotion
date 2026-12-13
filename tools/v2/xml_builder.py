@@ -1,16 +1,19 @@
-"""Build V2 Unitree A1 MJCF XML directly from assets/unitree_a1/a1.xml.
+"""Build V2/V2.1 Unitree A1 MJCF XML directly from assets/unitree_a1/a1.xml.
 
 Key V2 Sim2Sim alignment choices:
 1. Converts <position> actuators to torque <motor> actuators ([-33.5, 33.5] Nm)
    with zero implicit joint damping/frictionloss so 100% of Kp/Kd lives in the
    explicit PD law shared verbatim by MJX training and deploy_cpp (via policy_config.yaml).
 2. Sets margin="0" on ALL geoms (including <default>) for Warp MULTICCD stability.
-3. Supports exporting a standalone Sim2Sim XML + assets bundle for deploy_cpp.
+3. Supports exporting standalone flat / single-lane / composite Sim2Sim XML + assets
+   bundles for deploy_cpp, with configurable home keyframe (spawn_z + default_dof_pos).
 """
 from pathlib import Path
 import shutil
-from typing import Dict, Tuple
+from typing import Dict, Sequence, Tuple
 import xml.etree.ElementTree as ET
+
+from tools.v2.config import DEFAULT_DOF_POS
 
 
 def build_a1_v2_xml(
@@ -22,6 +25,8 @@ def build_a1_v2_xml(
     iterations: int = 12,
     ls_iterations: int = 10,
     meshdir: str = "",
+    default_dof_pos: Sequence[float] = DEFAULT_DOF_POS,
+    spawn_z: float = 0.28,
 ) -> Tuple[str, Dict[str, bytes]]:
     """Return (xml_string, mesh_assets_dict) ready for mujoco.MjModel.from_xml_string."""
     asset_root = Path(asset_root)
@@ -83,6 +88,9 @@ def build_a1_v2_xml(
     if terrain == "curriculum":
         from tools.v2.terrain_curriculum import append_curriculum_geoms
         append_curriculum_geoms(world)
+    elif terrain == "composite":
+        from tools.v2.terrain_curriculum import append_composite_course_geoms
+        append_composite_course_geoms(world)
     elif ":" in terrain:
         from tools.v2.terrain_curriculum import append_single_lane_geoms
         fam_name, lvl_str = terrain.split(":", 1)
@@ -136,7 +144,8 @@ def build_a1_v2_xml(
 
     key = root.find("keyframe/key[@name='home']")
     if key is not None:
-        key.set("qpos", "0 0 0.28 1 0 0 0 0 0.9 -1.8 0 0.9 -1.8 0 0.9 -1.8 0 0.9 -1.8")
+        q_str = " ".join(f"{float(v):g}" for v in default_dof_pos)
+        key.set("qpos", f"0 0 {float(spawn_z):g} 1 0 0 0 {q_str}")
         key.set("ctrl", "0 0 0 0 0 0 0 0 0 0 0 0")
 
     ET.indent(root)
@@ -152,6 +161,8 @@ def write_sim2sim_xml_bundle(
     terrain: str = "flat",
     iterations: int = 100,
     filename: str = "a1_sim2sim.xml",
+    default_dof_pos: Sequence[float] = DEFAULT_DOF_POS,
+    spawn_z: float = 0.28,
 ) -> Path:
     """Materialize a1_sim2sim.xml + mesh assets/ for deploy_cpp/src/main.cpp."""
     out_dir = Path(out_dir)
@@ -163,6 +174,8 @@ def write_sim2sim_xml_bundle(
         iterations=iterations,
         ls_iterations=50,
         meshdir="assets",
+        default_dof_pos=default_dof_pos,
+        spawn_z=spawn_z,
     )
     xml_out = out_dir / filename
     xml_out.write_text(xml_str, encoding="utf-8")
