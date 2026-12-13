@@ -1,4 +1,4 @@
-"""Vectorized JAX/MJX (Warp-ready) Unitree A1 locomotion environment for V2."""
+"""Vectorized JAX/MJX (Warp-ready) Unitree A1 locomotion environment for V2/V2.1."""
 from pathlib import Path
 from typing import Callable, Dict, NamedTuple, Optional, Tuple
 import jax
@@ -7,7 +7,6 @@ import mujoco
 from mujoco import mjx
 
 from tools.v2.config import (
-    DEFAULT_DOF_POS,
     DOF_POS_LOWER,
     DOF_POS_UPPER,
     EnvConfig,
@@ -45,6 +44,7 @@ class EnvState(NamedTuple):
     feet_air_time: jp.ndarray
     last_contact: jp.ndarray
     terrain_level: jp.ndarray
+    is_anchor: jp.ndarray
     spawn_x: jp.ndarray
     expected_dx: jp.ndarray
     step_count: jp.ndarray
@@ -72,6 +72,9 @@ class A1V2Env:
         elif terrain == "curriculum":
             from tools.v2.terrain_curriculum import curriculum_ground_height
             self.ground_height_fn = curriculum_ground_height
+        elif terrain == "composite":
+            from tools.v2.terrain_curriculum import composite_ground_height
+            self.ground_height_fn = composite_ground_height
         else:
             self.ground_height_fn = lambda x, y: jp.zeros_like(x)
 
@@ -80,6 +83,9 @@ class A1V2Env:
             sim_dt=cfg.sim_dt,
             terrain=terrain,
             iterations=cfg.solver_iterations,
+            ls_iterations=cfg.ls_iterations,
+            default_dof_pos=cfg.default_dof_pos,
+            spawn_z=cfg.spawn_z,
         )
         self.mj_model = mujoco.MjModel.from_xml_string(xml_str, assets=assets)
         if friction_override is not None:
@@ -88,6 +94,10 @@ class A1V2Env:
         self.impl = cfg.impl
         if self.impl != "jax":
             self.mx = mjx.put_model(self.mj_model, impl=self.impl)
+            if hasattr(self.mx.opt, "_impl") and hasattr(self.mx.opt._impl, "warn_overflow"):
+                self.mx = self.mx.replace(
+                    opt=self.mx.opt.replace(_impl=self.mx.opt._impl.replace(warn_overflow=0))
+                )
             self._data_template = mjx.make_data(
                 self.mj_model,
                 impl=self.impl,
@@ -111,8 +121,16 @@ class A1V2Env:
             ],
             dtype=jp.int32,
         )
+        self.undesired_contact_adrs = jp.array(
+            [
+                int(self.mj_model.sensor_adr[self.mj_model.sensor(f"{leg}_{part}_contact_found").id])
+                for leg in ("FR", "FL", "RR", "RL")
+                for part in ("thigh", "calf")
+            ],
+            dtype=jp.int32,
+        )
 
-        self.q0 = jp.array(DEFAULT_DOF_POS, dtype=jp.float32)
+        self.q0 = jp.array(cfg.default_dof_pos, dtype=jp.float32)
         self.dof_lower = jp.array(DOF_POS_LOWER, dtype=jp.float32)
         self.dof_upper = jp.array(DOF_POS_UPPER, dtype=jp.float32)
         self.action_scale_vec = jp.array(cfg.action_scale_12, dtype=jp.float32)
@@ -143,17 +161,39 @@ class A1V2Env:
         in_axes = in_axes.replace(geom_friction=0)
         return mx_batched, in_axes, frictions
 
-    def _sample_command(self, rng: jp.ndarray, progress: jp.ndarray) -> jp.ndarray:
+    def _sample_command(
+        self,
+        rng: jp.ndarray,
+        progress: jp.ndarray,
+        is_anchor: jp.ndarray = jp.bool_(False),
+    ) -> jp.ndarray:
         ramp = jp.clip((progress - 0.30) / 0.40, 0.0, 1.0)
-        k1, k2, k3, k4 = jax.random.split(rng, 4)
+        k1, k2, k3, k4, k5, k6, k7, k8 = jax.random.split(rng, 8)
 
         if self.terrain == "curriculum":
             vx_lo = 0.25 + ramp * (0.40 - 0.25)
             vx_hi = 0.55 + ramp * (0.90 - 0.55)
-            vx = jax.random.uniform(k1, (), minval=vx_lo, maxval=vx_hi)
-            vy = jax.random.uniform(k2, (), minval=-0.08, maxval=0.08)
-            wz = jax.random.uniform(k3, (), minval=-0.12, maxval=0.12)
-            return jp.array([vx, vy, wz], dtype=jp.float32)
+            vy_lane = 0.15 if self.cfg.omni_curriculum else 0.08
+            wz_lane = 0.25 if self.cfg.omni_curriculum else 0.12
+            lane_cmd = jp.array(
+                [
+                    jax.random.uniform(k1, (), minval=vx_lo, maxval=vx_hi),
+                    jax.random.uniform(k2, (), minval=-vy_lane, maxval=vy_lane),
+                    jax.random.uniform(k3, (), minval=-wz_lane, maxval=wz_lane),
+                ],
+                dtype=jp.float32,
+            )
+            if not self.cfg.omni_curriculum:
+                return lane_cmd
+
+            # Anchor envs (20%) drill full omnidirectional tracking + zero-velocity stand-still
+            # without disrupting the 80% lane-progression envs.
+            omni_vx = jax.random.uniform(k4, (), minval=-0.40 * ramp, maxval=0.55 + 0.45 * ramp)
+            omni_vy = jax.random.uniform(k5, (), minval=-0.35 * ramp - 0.08, maxval=0.35 * ramp + 0.08)
+            omni_wz = jax.random.uniform(k6, (), minval=-0.80 * ramp - 0.12, maxval=0.80 * ramp + 0.12)
+            is_stop = jax.random.bernoulli(k7, ramp * 0.15)
+            omni_cmd = jp.where(is_stop, jp.zeros(3, dtype=jp.float32), jp.array([omni_vx, omni_vy, omni_wz], dtype=jp.float32))
+            return jp.where(is_anchor, omni_cmd, lane_cmd)
 
         vx_lo = 0.15 + ramp * (self.cfg.cmd_vx_range[0] - 0.15)
         vx_hi = 0.45 + ramp * (self.cfg.cmd_vx_range[1] - 0.45)
@@ -164,7 +204,7 @@ class A1V2Env:
         vx = jax.random.uniform(k1, (), minval=vx_lo, maxval=vx_hi)
         vy = jax.random.uniform(k2, (), minval=-vy_max, maxval=vy_max)
         wz = jax.random.uniform(k3, (), minval=-wz_max, maxval=wz_max)
-        is_stop = jax.random.bernoulli(k4, stop_prob)
+        is_stop = jax.random.bernoulli(k8, stop_prob)
         cmd = jp.array([vx, vy, wz], dtype=jp.float32)
         return jp.where(is_stop, jp.zeros(3, dtype=jp.float32), cmd)
 
@@ -257,10 +297,12 @@ class A1V2Env:
         progress: jp.ndarray = jp.float32(1.0),
         terrain_level: jp.ndarray = jp.int32(0),
         terrain_family: jp.ndarray = jp.int32(-1),
+        is_anchor: jp.ndarray = jp.bool_(False),
     ) -> EnvState:
         mx = self.mx if mx is None else mx
         mu = jp.float32(0.8) if friction_val is None else jp.float32(friction_val)
         lvl = jp.clip(jp.asarray(terrain_level, dtype=jp.int32), 0, 9)
+        anchor_flag = jp.asarray(is_anchor, dtype=jp.bool_)
 
         k_pos, k_yaw, k_q, k_cmd, k_dr, k_push, k_obs, k_next = jax.random.split(rng, 8)
         if self.terrain == "curriculum":
@@ -279,7 +321,7 @@ class A1V2Env:
 
         q_init = self.q0 + jax.random.uniform(k_q, (12,), minval=-0.05, maxval=0.05)
         q_init = jp.clip(q_init, self.dof_lower, self.dof_upper)
-        z0 = self.ground_height_fn(x, y) + 0.30
+        z0 = self.ground_height_fn(x, y) + self.cfg.spawn_z
 
         qpos = jp.concatenate([jp.array([x, y, z0], dtype=jp.float32), quat, q_init])
         qvel = jp.zeros(18, dtype=jp.float32)
@@ -288,7 +330,7 @@ class A1V2Env:
         data = self._data_template.replace(qpos=qpos, qvel=qvel, ctrl=ctrl)
         data = mjx.forward(mx, data)
 
-        cmd = self._sample_command(k_cmd, progress)
+        cmd = self._sample_command(k_cmd, progress, anchor_flag)
         dr_params, action_delay = self._sample_dr(k_dr, mu)
         last_action = jp.zeros(12, dtype=jp.float32)
         push_vel = jp.zeros(3, dtype=jp.float32)
@@ -309,6 +351,7 @@ class A1V2Env:
             "action_delta": jp.float32(0.0),
             "torque_sat": jp.float32(0.0),
             "stumble": jp.float32(0.0),
+            "undesired_contact": jp.float32(0.0),
         }
 
         return EnvState(
@@ -329,6 +372,7 @@ class A1V2Env:
             feet_air_time=jp.zeros(4, dtype=jp.float32),
             last_contact=contacts,
             terrain_level=lvl,
+            is_anchor=anchor_flag,
             spawn_x=jp.float32(x),
             expected_dx=jp.float32(0.0),
             step_count=jp.int32(0),
@@ -390,10 +434,19 @@ class A1V2Env:
         )
         push_vel = jp.where(do_push, impulse, state.push_vel * 0.9)
 
+        use_ts_limit = self.cfg.torque_speed_limit
+        max_jvel = self.cfg.max_joint_vel
+
         def substep(d, _):
             q = d.qpos[7:19]
             dq = d.qvel[6:18]
-            tau = jp.clip((kp * (q_des - q) - kd * dq) * tau_scale, -tau_lim, tau_lim)
+            raw_tau = (kp * (q_des - q) - kd * dq) * tau_scale
+            if use_ts_limit:
+                tau_hi = tau_lim * (1.0 - jp.clip(jp.maximum(dq, 0.0) / max_jvel, 0.0, 1.0))
+                tau_lo = -tau_lim * (1.0 - jp.clip(jp.maximum(-dq, 0.0) / max_jvel, 0.0, 1.0))
+                tau = jp.clip(raw_tau, tau_lo, tau_hi)
+            else:
+                tau = jp.clip(raw_tau, -tau_lim, tau_lim)
             d = mjx.step(mx, d.replace(ctrl=tau))
             return d, (tau, dq)
 
@@ -405,7 +458,7 @@ class A1V2Env:
         step_count = state.step_count + 1
         expected_dx = state.expected_dx + jp.maximum(state.cmd[0], 0.0) * self.cfg.ctrl_dt
         resample = (step_count % self.cfg.cmd_resample_steps) == 0
-        new_cmd = self._sample_command(k_cmd, progress)
+        new_cmd = self._sample_command(k_cmd, progress, state.is_anchor)
         cmd = jp.where(resample, new_cmd, state.cmd)
 
         obs, obs_clean, priv_obs, v_gt, contacts = self._compute_obs(
@@ -429,7 +482,13 @@ class A1V2Env:
         r_orient = jp.sum(jp.square(g_b[:2]))
 
         foot_pos = data.site_xpos[self.foot_site_ids]
-        terrain_z = jp.mean(self.ground_height_fn(foot_pos[:, 0], foot_pos[:, 1]))
+        foot_ground_z = self.ground_height_fn(foot_pos[:, 0], foot_pos[:, 1])
+        if rw.use_stance_height:
+            stance_sum = jp.sum(contacts)
+            stance_z = jp.sum(contacts * foot_ground_z) / jp.maximum(stance_sum, 1.0)
+            terrain_z = jp.where(stance_sum > 0.5, stance_z, jp.mean(foot_ground_z))
+        else:
+            terrain_z = jp.mean(foot_ground_z)
         rel_base_z = data.qpos[2] - terrain_z
         r_height = jp.square(rel_base_z - rw.target_base_height)
 
@@ -439,13 +498,13 @@ class A1V2Env:
         r_air = jp.sum((feet_air_time - 0.25) * first_contact) * moving.astype(jp.float32)
         feet_air_time = feet_air_time * (1.0 - contacts)
 
-        # Optional diagonal trot shaping (--upright-trot): FR+RL vs FL+RR in-phase,
+        # Optional diagonal trot shaping: FR+RL vs FL+RR in-phase,
         # the two diagonal pairs anti-phase. Inactive when rw.trot_gait == 0.0.
         diag_sync = (1.0 - jp.abs(contacts[0] - contacts[3])) + (1.0 - jp.abs(contacts[1] - contacts[2]))
         diag_anti = jp.abs(contacts[0] - contacts[1]) + jp.abs(contacts[2] - contacts[3])
         r_trot = 0.25 * (diag_sync + diag_anti) * moving.astype(jp.float32)
 
-        foot_rel_z = foot_pos[:, 2] - self.ground_height_fn(foot_pos[:, 0], foot_pos[:, 1])
+        foot_rel_z = foot_pos[:, 2] - foot_ground_z
         swing = 1.0 - contacts
         if rw.one_sided_clearance:
             # Penalize only under-lifting below target clearance; never penalize lifting higher
@@ -458,6 +517,7 @@ class A1V2Env:
             axis=-1,
         )
         stumble_flag = jp.any((contacts > 0.5) & (foot_vel_xy > 1.2)).astype(jp.float32)
+        undesired_hits = jp.sum((data.sensordata[self.undesired_contact_adrs] > 0.0).astype(jp.float32))
 
         d1 = action - state.last_action
         d2 = action - 2.0 * state.last_action + state.prev_last_action
@@ -469,6 +529,7 @@ class A1V2Env:
         out_of_limits = jp.maximum(self.soft_lower - q, 0.0) + jp.maximum(q - self.soft_upper, 0.0)
         r_limits = jp.sum(out_of_limits)
         r_pose = jp.sum(jp.square(q - self.q0))
+        r_calf_fold = jp.sum(jp.square(jp.maximum(-2.20 - q[2::3], 0.0)))
         r_stand = jp.sum(jp.square(q - self.q0)) * (1.0 - moving.astype(jp.float32))
 
         bad_orient = g_b[2] > -0.25
@@ -489,6 +550,8 @@ class A1V2Env:
             + rw.trot_gait * r_trot
             + rw.feet_clearance * r_clearance
             + rw.stumble * stumble_flag
+            + rw.undesired_contact * undesired_hits
+            + rw.calf_fold * r_calf_fold
             + rw.action_rate * r_act_rate
             + rw.action_smoothness_2nd * r_act_2nd
             + rw.torques * r_torques
@@ -513,6 +576,7 @@ class A1V2Env:
             "action_delta": jp.linalg.norm(d1),
             "torque_sat": torque_sat,
             "stumble": stumble_flag,
+            "undesired_contact": undesired_hits,
         }
 
         next_state = EnvState(
@@ -533,6 +597,7 @@ class A1V2Env:
             feet_air_time=feet_air_time,
             last_contact=contacts,
             terrain_level=state.terrain_level,
+            is_anchor=state.is_anchor,
             spawn_x=state.spawn_x,
             expected_dx=expected_dx,
             step_count=step_count,

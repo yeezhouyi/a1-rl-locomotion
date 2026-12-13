@@ -1,4 +1,4 @@
-"""End-to-end JAX/MJX + Flax + Optax trainer for V2 Phase 1 & Phase 2."""
+"""End-to-end JAX/MJX + Flax + Optax trainer for V2/V2.1 Phase 1 & Phase 2."""
 import argparse
 import json
 import time
@@ -10,7 +10,13 @@ import jax.numpy as jp
 import numpy as np
 import optax
 
-from tools.v2.config import DEFAULT_PER_JOINT_ACTION_SCALE, EnvConfig, TrainConfig, export_policy_config_yaml
+from tools.v2.config import (
+    DEFAULT_PER_JOINT_ACTION_SCALE,
+    UPRIGHT_DOF_POS,
+    EnvConfig,
+    TrainConfig,
+    export_policy_config_yaml,
+)
 from tools.v2.env_a1 import A1V2Env, EnvState
 from tools.v2.networks import (
     GaussianActorCritic,
@@ -40,6 +46,8 @@ class Transition(NamedTuple):
     done: jp.ndarray
     v_gt: jp.ndarray
     next_obs_gt: jp.ndarray
+    contacts_gt: jp.ndarray
+    h_scan_gt: jp.ndarray
     vae_eps: jp.ndarray
 
 
@@ -97,7 +105,7 @@ def train_ppo_family(
         mx_batched, mx_in_axes = env.mx, None
         frictions = jp.full((train_cfg.num_envs,), 0.8, dtype=jp.float32)
 
-    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None, 0, 0)))
+    vmap_reset = jax.jit(jax.vmap(env.reset, in_axes=(0, mx_in_axes, 0, None, 0, 0, 0)))
     # Family-bound curriculum: each env trains one terrain family (0=stairs, 1=slopes, 2=discrete)
     # Orthogonal 20% anchor slots (idx % 5 == 0; gcd(3, 5) == 1) uniformly sample [0..9] to prevent forgetting.
     env_families = jp.arange(train_cfg.num_envs, dtype=jp.int32) % 3
@@ -127,7 +135,9 @@ def train_ppo_family(
             next_levels = next_states.terrain_level
 
         reset_keys = jax.random.split(k_rst_split, train_cfg.num_envs)
-        fresh_states = vmap_reset(reset_keys, mx_batched, frictions, progress, next_levels, env_families)
+        fresh_states = vmap_reset(
+            reset_keys, mx_batched, frictions, progress, next_levels, env_families, is_anchor_env
+        )
         final_states = _select_autoreset(fresh_states, next_states, next_states.done, train_cfg.num_envs)
         return final_states, rewards, next_states.done, next_obs_clean
 
@@ -136,6 +146,8 @@ def train_ppo_family(
         action_dim=env_cfg.action_dim,
         latent_dim=train_cfg.latent_dim,
         obs_dim=env_cfg.obs_dim,
+        terrain_decoder=train_cfg.terrain_decoder,
+        scan_dim=env_cfg.scan_nx * env_cfg.scan_ny,
     )
     if init_ckpt:
         params, obs_stats, priv_stats = load_checkpoint_npz(Path(init_ckpt))
@@ -168,7 +180,13 @@ def train_ppo_family(
     rand_init = jax.random.randint(k_anchor_init, (train_cfg.num_envs,), 0, 10)
     init_levels = jp.where(is_anchor_env & (env_cfg.terrain == "curriculum"), rand_init, base_init)
     env_state = vmap_reset(
-        jax.random.split(k_rst_init, train_cfg.num_envs), mx_batched, frictions, jp.float32(0.0), init_levels, env_families
+        jax.random.split(k_rst_init, train_cfg.num_envs),
+        mx_batched,
+        frictions,
+        jp.float32(0.0),
+        init_levels,
+        env_families,
+        is_anchor_env,
     )
 
     def make_update_step(stop_est_grad: bool):
@@ -192,6 +210,10 @@ def train_ppo_family(
                 next_st, reward, done, next_obs_clean = step_with_autoreset(st, action, k_rst_step, progress)
                 next_o_n = normalize_obs(next_obs_clean, obs_stats)
 
+                # Extract raw contacts (4D) and local terrain height scan (45D) from unnormalized priv_obs
+                contacts_gt = st.priv_obs[:, 48:52]
+                h_scan_gt = st.priv_obs[:, 63:108]
+
                 trans = Transition(
                     obs=o_n,
                     obs_hist=h_n,
@@ -203,6 +225,8 @@ def train_ppo_family(
                     done=done,
                     v_gt=st.v_gt,
                     next_obs_gt=next_o_n,
+                    contacts_gt=contacts_gt,
+                    h_scan_gt=h_scan_gt,
                     vae_eps=vae_eps,
                 )
                 return (next_st, r), (trans, next_st.obs, next_st.priv_obs, next_st.metrics)
@@ -266,6 +290,8 @@ def train_ppo_family(
                 rec_loss = jp.float32(0.0)
                 vae_kl = jp.float32(0.0)
                 vel_mae = jp.float32(0.0)
+                contact_loss = jp.float32(0.0)
+                height_loss = jp.float32(0.0)
 
                 if train_cfg.algo == "asym_est":
                     vel_loss = jp.mean(jp.sum(jp.square(out["v_hat"] - mb_tr.v_gt), axis=-1))
@@ -277,11 +303,18 @@ def train_ppo_family(
                             axis=-1,
                         )
                     )
+                    if train_cfg.terrain_decoder:
+                        contact_loss = jp.mean(
+                            optax.sigmoid_binary_cross_entropy(out["contact_logits"], mb_tr.contacts_gt)
+                        )
+                        height_loss = jp.mean(jp.square(out["h_scan_hat"] - mb_tr.h_scan_gt))
 
                 est_loss = (
                     train_cfg.est_vel_coef * vel_loss
                     + train_cfg.est_rec_coef * rec_loss
                     + train_cfg.est_kl_coef * vae_kl
+                    + train_cfg.est_contact_coef * contact_loss
+                    + train_cfg.est_height_coef * height_loss
                 )
                 total = pg_loss + train_cfg.vf_coef * vf_loss - ent_coef * ent + est_loss
                 aux_info = {
@@ -294,6 +327,8 @@ def train_ppo_family(
                     "vel_mae": vel_mae,
                     "rec_loss": rec_loss,
                     "vae_kl": vae_kl,
+                    "contact_loss": contact_loss,
+                    "height_loss": height_loss,
                 }
                 return total, aux_info
 
@@ -328,6 +363,7 @@ def train_ppo_family(
             train_info["yaw_err"] = jp.mean(step_metrics["yaw_err"])
             train_info["action_delta"] = jp.mean(step_metrics["action_delta"])
             train_info["torque_sat"] = jp.mean(step_metrics["torque_sat"])
+            train_info["undesired_contact"] = jp.mean(step_metrics["undesired_contact"])
             lvls_f = env_state.terrain_level.astype(jp.float32)
             non_anchor = (~is_anchor_env).astype(jp.float32)
             train_info["terrain_level_mean"] = jp.sum(lvls_f * non_anchor) / jp.maximum(jp.sum(non_anchor), 1.0)
@@ -348,7 +384,9 @@ def train_ppo_family(
     progress_path = out_dir / "progress.jsonl"
     print(f"[V2] algo={train_cfg.algo} terrain={env_cfg.terrain} ep_len={env_cfg.episode_length} "
           f"H={env_cfg.history_len} envs={train_cfg.num_envs} sim_dt={env_cfg.sim_dt} "
-          f"stair_boost={env_cfg.rewards.one_sided_clearance} start_level={start_level} "
+          f"spawn_z={env_cfg.spawn_z} stance_h={env_cfg.rewards.use_stance_height} "
+          f"t_dec={train_cfg.terrain_decoder} omni={env_cfg.omni_curriculum} "
+          f"ts_lim={env_cfg.torque_speed_limit} start_level={start_level} "
           f"updates={num_updates} total_steps={num_updates * steps_per_update}", flush=True)
 
     for u in range(1, num_updates + 1):
@@ -505,14 +543,20 @@ def main():
     ap.add_argument("--steps", type=int, default=30_000_000)
     ap.add_argument("--sim-dt", type=float, default=0.002)
     ap.add_argument("--episode-length", type=int, default=0)
-    ap.add_argument("--history-len", type=int, default=6)
+    ap.add_argument("--history-len", type=int, default=None)
     ap.add_argument("--solver-iterations", type=int, default=12)
+    ap.add_argument("--ls-iterations", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
     ap.add_argument("--stair-boost", action="store_true", help="Enable one-sided 12cm clearance + balanced feet_air_time=0.45")
     ap.add_argument("--per-joint-scale", action="store_true", help="Use per-joint action_scale (hip=0.30, thigh=0.70, calf=0.75)")
-    ap.add_argument("--upright-trot", action="store_true", help="Optional gait shaping: taller stance + diagonal trot (base_height=-25, pose=-0.30, feet_air_time=0.60, trot_gait=0.35)")
+    ap.add_argument("--upright-trot", action="store_true", help="Legacy V2.0 gait shaping: base_height=-25, pose=-0.30, feet_air_time=0.60, trot_gait=0.35")
+    ap.add_argument("--upright-stance", action="store_true", help="V2.1 P0: upright default_dof_pos (0,0.72,-1.44), spawn_z=0.34, stance-relative height (base_height=-7.0)")
+    ap.add_argument("--terrain-decoder", action="store_true", help="V2.1 P1: DreamWaQ auxiliary contact + h_scan decoder heads (training-only)")
+    ap.add_argument("--omni-curriculum", action="store_true", help="V2.1 P2: omnidirectional + zero-vel drills on 20%% anchor envs")
+    ap.add_argument("--torque-speed-limit", action="store_true", help="V2.1 P2: linear motor torque-speed envelope (max_joint_vel=21 rad/s)")
+    ap.add_argument("--v21-unified", action="store_true", help="V2.1 all-in-one preset: P0 upright-stance + per-joint-scale + stair-boost + P1 H=10 + terrain-decoder + P2 omni-curriculum + torque-speed-limit")
     ap.add_argument("--start-level", type=int, default=0, help="Initial curriculum level [0..9]")
     ap.add_argument("--no-friction-dr", action="store_true")
     ap.add_argument("--init-ckpt", default="")
@@ -520,19 +564,45 @@ def main():
     args = ap.parse_args()
 
     ep_len = args.episode_length if args.episode_length > 0 else (600 if args.terrain == "curriculum" else 1000)
+    hist_len = args.history_len if args.history_len is not None else (10 if args.v21_unified else 6)
 
     env_cfg = EnvConfig(
         sim_dt=args.sim_dt,
         episode_length=ep_len,
-        history_len=args.history_len,
+        history_len=hist_len,
         solver_iterations=args.solver_iterations,
+        ls_iterations=args.ls_iterations,
         terrain=args.terrain,
         impl=args.impl,
     )
+
+    if args.v21_unified:
+        env_cfg.default_dof_pos = UPRIGHT_DOF_POS
+        env_cfg.spawn_z = 0.34
+        env_cfg.action_scale_vec = DEFAULT_PER_JOINT_ACTION_SCALE
+        env_cfg.omni_curriculum = True
+        env_cfg.torque_speed_limit = True
+        env_cfg.rewards.use_stance_height = True
+        env_cfg.rewards.base_height = -7.0
+        env_cfg.rewards.orientation = -5.0
+        env_cfg.rewards.pose = -0.45
+        env_cfg.rewards.stand_still = -2.0
+        env_cfg.rewards.undesired_contact = -2.5
+        env_cfg.rewards.calf_fold = -5.0
+        env_cfg.rewards.one_sided_clearance = True
+        env_cfg.rewards.max_foot_height = 0.12
+        env_cfg.rewards.feet_air_time = 0.45
+        env_cfg.rewards.trot_gait = 0.25
+
     if args.stair_boost:
         env_cfg.rewards.one_sided_clearance = True
         env_cfg.rewards.max_foot_height = 0.12
         env_cfg.rewards.feet_air_time = 0.45
+    if args.upright_stance:
+        env_cfg.default_dof_pos = UPRIGHT_DOF_POS
+        env_cfg.spawn_z = 0.34
+        env_cfg.rewards.use_stance_height = True
+        env_cfg.rewards.base_height = -7.0
     if args.upright_trot:
         env_cfg.rewards.base_height = -25.0
         env_cfg.rewards.pose = -0.30
@@ -540,12 +610,17 @@ def main():
         env_cfg.rewards.trot_gait = 0.35
     if args.per_joint_scale:
         env_cfg.action_scale_vec = DEFAULT_PER_JOINT_ACTION_SCALE
+    if args.omni_curriculum:
+        env_cfg.omni_curriculum = True
+    if args.torque_speed_limit:
+        env_cfg.torque_speed_limit = True
 
     train_cfg = TrainConfig(
         algo=args.algo,
         seed=args.seed,
         num_envs=args.envs,
         total_steps=args.steps,
+        terrain_decoder=bool(args.terrain_decoder or args.v21_unified),
     )
     out_dir = Path(args.out)
 

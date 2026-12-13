@@ -1,16 +1,18 @@
-"""Phase 3: Export Flax/JAX V2 .npz -> PyTorch mirror -> ONNX (opset 17)
+"""Phase 3: Export Flax/JAX V2/V2.1 .npz -> PyTorch mirror -> ONNX (opset 17)
 + paired policy_config.yaml + paired a1_sim2sim.xml (+ mesh assets) for deploy_cpp.
 
 Verifies 3-way numerical parity (JAX/Flax <-> PyTorch <-> ONNX Runtime < 1e-5)
 across 1,000 random observations with full IEEE FP32 precision in JAX.
 """
 import argparse
+import inspect
 import json
 from pathlib import Path
 
 import numpy as np
 import yaml
 
+from tools.v2.config import DEFAULT_DOF_POS
 from tools.v2.xml_builder import write_sim2sim_xml_bundle
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,6 +109,7 @@ def run_jax_reference(npz_path: Path, pcfg: dict, test_x: np.ndarray):
     obs_dim = int(pcfg["obs_dim"])
     hist_len = int(pcfg["history_len"])
     latent_dim = int(pcfg["latent_dim"])
+    has_terrain_dec = bool(pcfg.get("terrain_decoder", False)) or ("dec_terrain_fc0" in params.get("params", {}))
 
     h_frames = jp.asarray(test_x).reshape(-1, hist_len, obs_dim)
     h_norm = normalize_obs(h_frames, obs_stats)
@@ -126,7 +129,12 @@ def run_jax_reference(npz_path: Path, pcfg: dict, test_x: np.ndarray):
         vel = jp.zeros((test_x.shape[0], 3), dtype=jp.float32)
         return np.asarray(act), np.asarray(vel)
 
-    model = GaussianActorCritic(algo=algo, latent_dim=latent_dim, obs_dim=obs_dim)
+    model = GaussianActorCritic(
+        algo=algo,
+        latent_dim=latent_dim,
+        obs_dim=obs_dim,
+        terrain_decoder=has_terrain_dec,
+    )
     out = model.apply(params, o_t, h_flat, dummy_priv, jax.random.PRNGKey(0), deterministic=True)
     act = jp.clip(out["mean"], -1.0, 1.0)
     vel = out.get("v_hat", jp.zeros((test_x.shape[0], 3), dtype=jp.float32))
@@ -138,7 +146,11 @@ def main():
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--out", default="deploy_cpp/models/a1_policy.onnx")
     ap.add_argument("--samples", type=int, default=1000)
-    ap.add_argument("--extra-terrain", default="", help="Optional single-lane Sim2Sim XML, e.g. slope:5 or stair:5")
+    ap.add_argument(
+        "--extra-terrain",
+        default="",
+        help="Optional comma-separated Sim2Sim XMLs, e.g. slope:5,stair:5,discrete:5,composite",
+    )
     args = ap.parse_args()
 
     import onnxruntime as ort
@@ -154,20 +166,23 @@ def main():
     flat_dim = int(pcfg["history_flat_dim"])
     dummy = torch.zeros((1, flat_dim), dtype=torch.float32)
 
-    torch.onnx.export(
-        model,
-        (dummy,),
-        str(out_onnx),
+    export_kwargs = dict(
         opset_version=17,
         input_names=["obs_hist"],
         output_names=["action", "vel_est"],
         do_constant_folding=True,
     )
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+    torch.onnx.export(model, (dummy,), str(out_onnx), **export_kwargs)
 
     (out_onnx.parent / "policy_config.yaml").write_text(
         (run_dir / "policy_config.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    default_dof_pos = tuple(float(v) for v in pcfg.get("default_dof_pos", DEFAULT_DOF_POS))
+    spawn_z = float(pcfg.get("spawn_z", 0.28))
+
     xml_out = write_sim2sim_xml_bundle(
         DEFAULT_ASSETS,
         out_onnx.parent,
@@ -175,17 +190,24 @@ def main():
         terrain="flat",
         iterations=100,
         filename="a1_sim2sim.xml",
+        default_dof_pos=default_dof_pos,
+        spawn_z=spawn_z,
     )
+    extra_xmls = []
     if args.extra_terrain:
-        safe_tag = args.extra_terrain.replace(":", "_l")
-        write_sim2sim_xml_bundle(
-            DEFAULT_ASSETS,
-            out_onnx.parent,
-            sim_dt=float(pcfg.get("sim_dt", 0.002)),
-            terrain=args.extra_terrain,
-            iterations=100,
-            filename=f"a1_sim2sim_{safe_tag}.xml",
-        )
+        for spec in (s.strip() for s in args.extra_terrain.split(",") if s.strip()):
+            safe_tag = spec.replace(":", "_l")
+            extra_path = write_sim2sim_xml_bundle(
+                DEFAULT_ASSETS,
+                out_onnx.parent,
+                sim_dt=float(pcfg.get("sim_dt", 0.002)),
+                terrain=spec,
+                iterations=100,
+                filename=f"a1_sim2sim_{safe_tag}.xml",
+                default_dof_pos=default_dof_pos,
+                spawn_z=spawn_z,
+            )
+            extra_xmls.append(str(extra_path))
 
     rng = np.random.default_rng(2026)
     test_x = rng.normal(0.0, 0.5, size=(args.samples, flat_dim)).astype(np.float32)
@@ -226,6 +248,7 @@ def main():
     report = {
         "onnx_path": str(out_onnx),
         "xml_path": str(xml_out),
+        "extra_xmls": extra_xmls,
         "algo": pcfg["algo"],
         "sim_dt": float(pcfg.get("sim_dt", 0.002)),
         "samples": args.samples,

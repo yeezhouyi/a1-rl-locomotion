@@ -27,6 +27,9 @@ struct PolicyConfig {
   float kp = 30.0f;
   float kd = 0.8f;
   float torque_limit = 33.5f;
+  bool torque_speed_limit = false;
+  float max_joint_vel = 21.0f;
+  float spawn_z = 0.28f;
   float action_scale = 0.5f;
   std::array<float, 12> action_scale_vec = {
       0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f,
@@ -84,6 +87,10 @@ inline std::string Unquote(const std::string& s) {
     return s.substr(1, s.size() - 2);
   }
   return s;
+}
+
+inline bool ParseBool(const std::string& s) {
+  return s == "true" || s == "True" || s == "TRUE" || s == "1";
 }
 
 inline std::vector<std::string> ParseFlowList(const std::string& val) {
@@ -172,6 +179,9 @@ inline PolicyConfig LoadPolicyConfigYaml(const std::string& path) {
     else if (full_key == "kp") cfg.kp = std::stof(val);
     else if (full_key == "kd") cfg.kd = std::stof(val);
     else if (full_key == "torque_limit") cfg.torque_limit = std::stof(val);
+    else if (full_key == "torque_speed_limit") cfg.torque_speed_limit = ParseBool(val);
+    else if (full_key == "max_joint_vel") cfg.max_joint_vel = std::stof(val);
+    else if (full_key == "spawn_z") cfg.spawn_z = std::stof(val);
     else if (full_key == "action_scale") { cfg.action_scale = std::stof(val); if (!cfg.has_action_scale_vec) cfg.action_scale_vec.fill(cfg.action_scale); }
     else if (full_key == "obs_scales.ang_vel") cfg.scale_ang_vel = std::stof(val);
     else if (full_key == "obs_scales.gravity") cfg.scale_gravity = std::stof(val);

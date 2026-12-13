@@ -1,4 +1,4 @@
-"""Flax Linen network architectures for all 4 Phase-1 baselines + .npz serialization."""
+"""Flax Linen network architectures for all 4 Phase-1 baselines + V2.1 terrain decoder + .npz serialization."""
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 import flax.linen as nn
@@ -64,6 +64,8 @@ class GaussianActorCritic(nn.Module):
     action_dim: int = 12
     latent_dim: int = 16
     obs_dim: int = 45
+    terrain_decoder: bool = False
+    scan_dim: int = 45
 
     @nn.compact
     def __call__(
@@ -105,6 +107,16 @@ class GaussianActorCritic(nn.Module):
 
             dec_in = jp.concatenate([v_hat, z], axis=-1)
             o_next_hat = MLP((128, 64), out_dim=self.obs_dim, out_scale=0.5, name="decoder")(dec_in)
+
+            if self.terrain_decoder:
+                # Training-only DreamWaQ auxiliary terrain decoder: forces z to encode
+                # 4-foot contact rhythm and local terrain elevation without adding any
+                # extra weights or latency to the exported ONNX encoder/actor.
+                t_h = nn.elu(nn.Dense(128, kernel_init=ortho_init(), name="dec_terrain_fc0")(dec_in))
+                t_h = nn.elu(nn.Dense(64, kernel_init=ortho_init(), name="dec_terrain_fc1")(t_h))
+                contact_logits = nn.Dense(4, kernel_init=ortho_init(0.5), name="dec_contact")(t_h)
+                h_scan_hat = nn.Dense(self.scan_dim, kernel_init=ortho_init(0.5), name="dec_hscan")(t_h)
+                aux.update(contact_logits=contact_logits, h_scan_hat=h_scan_hat)
 
             est_feat = jp.concatenate([v_hat, z], axis=-1)
             if stop_est_grad:

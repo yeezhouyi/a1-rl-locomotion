@@ -1,4 +1,4 @@
-"""Unified V2 configuration and policy_config.yaml exporter.
+"""Unified V2/V2.1 configuration and policy_config.yaml exporter.
 
 Single source of truth shared between JAX/MJX training, Python OOD evaluation,
 PyTorch/ONNX export, and Phase 3 C++17 deployment.
@@ -31,6 +31,14 @@ DEFAULT_DOF_POS: Tuple[float, ...] = (
     0.0, 0.9, -1.8,
     0.0, 0.9, -1.8,
     0.0, 0.9, -1.8,
+)
+
+# V2.1 upright stance: rigid height 0.321 m, loaded equilibrium ~0.28 m (spawn_z=0.34 m)
+UPRIGHT_DOF_POS: Tuple[float, ...] = (
+    0.0, 0.72, -1.44,
+    0.0, 0.72, -1.44,
+    0.0, 0.72, -1.44,
+    0.0, 0.72, -1.44,
 )
 
 DOF_POS_LOWER: Tuple[float, ...] = (
@@ -97,12 +105,15 @@ class RewardWeights:
     orientation: float = -3.0
     base_height: float = -2.0
     target_base_height: float = 0.28
+    use_stance_height: bool = False  # True via --upright-stance: height relative to stance feet
     feet_air_time: float = 0.4
-    trot_gait: float = 0.0  # >0 via --upright-trot: diagonal trot phase shaping
+    trot_gait: float = 0.0  # >0 via --upright-trot / --v21-unified: diagonal trot phase shaping
     feet_clearance: float = -0.5
     max_foot_height: float = 0.10
     one_sided_clearance: bool = False  # True via --stair-boost: penalize only under-lifting
     stumble: float = -1.5
+    undesired_contact: float = 0.0  # <0 via --v21-unified: penalize thigh/calf knee ground contact
+    calf_fold: float = 0.0          # <0 via --v21-unified: soft guard against calf over-folding (< -2.20 rad)
     action_rate: float = -0.15
     action_smoothness_2nd: float = -0.05
     torques: float = -0.0002
@@ -118,6 +129,7 @@ class EnvConfig:
     sim_dt: float = 0.002
     ctrl_dt: float = 0.02
     solver_iterations: int = 12
+    ls_iterations: int = 20
     terrain: str = "flat"
     episode_length: int = 1000
     history_len: int = 6
@@ -131,8 +143,13 @@ class EnvConfig:
     kp: float = 30.0
     kd: float = 0.8
     torque_limit: float = 33.5
+    torque_speed_limit: bool = False  # True via --torque-speed-limit: linear motor torque-speed envelope
+    max_joint_vel: float = 21.0       # Unitree A1 nominal no-load joint speed (rad/s)
     action_scale: float = 0.5
     action_scale_vec: Tuple[float, ...] = ()
+    default_dof_pos: Tuple[float, ...] = DEFAULT_DOF_POS
+    spawn_z: float = 0.30
+    omni_curriculum: bool = False     # True via --omni-curriculum: omni + zero-vel drills on anchor envs
     cmd_vx_range: Tuple[float, float] = (-0.6, 1.2)
     cmd_vy_range: Tuple[float, float] = (-0.4, 0.4)
     cmd_wz_range: Tuple[float, float] = (-0.8, 0.8)
@@ -175,6 +192,9 @@ class TrainConfig:
     est_vel_coef: float = 1.0
     est_rec_coef: float = 0.2
     est_kl_coef: float = 0.01
+    terrain_decoder: bool = False  # True via --terrain-decoder: aux contact + h_scan decoder heads
+    est_contact_coef: float = 0.2
+    est_height_coef: float = 0.5
     est_stop_grad_frac: float = 0.20
     log_interval_updates: int = 10
     save_interval_updates: int = 100
@@ -195,16 +215,20 @@ def export_policy_config_yaml(
         "history_flat_dim": env_cfg.obs_dim * env_cfg.history_len,
         "action_dim": env_cfg.action_dim,
         "latent_dim": train_cfg.latent_dim,
+        "terrain_decoder": bool(train_cfg.terrain_decoder),
         "ctrl_dt": env_cfg.ctrl_dt,
         "sim_dt": env_cfg.sim_dt,
         "solver_iterations": env_cfg.solver_iterations,
         "kp": env_cfg.kp,
         "kd": env_cfg.kd,
         "torque_limit": env_cfg.torque_limit,
+        "torque_speed_limit": bool(env_cfg.torque_speed_limit),
+        "max_joint_vel": float(env_cfg.max_joint_vel),
         "action_scale": env_cfg.action_scale,
         "action_scale_vec": list(env_cfg.action_scale_12),
+        "spawn_z": float(env_cfg.spawn_z),
         "joint_names": list(JOINT_NAMES),
-        "default_dof_pos": list(DEFAULT_DOF_POS),
+        "default_dof_pos": list(env_cfg.default_dof_pos),
         "dof_pos_lower": list(DOF_POS_LOWER),
         "dof_pos_upper": list(DOF_POS_UPPER),
         "obs_scales": asdict(env_cfg.obs_scales),
