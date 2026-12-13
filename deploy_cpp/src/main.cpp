@@ -201,15 +201,12 @@ int main(int argc, char** argv) {
       if (is_composite_demo) {
         // One-shot showcase schedule:
         // 0..34s: traverse flat+push -> 15 deg slope -> +/-5 cm blocks -> 8.5 cm stairs -> flat finish
-        // 34..37s: sidestep + left yaw turn on open finish zone
-        // 37..39s: counter-turn + right sidestep
-        // 39s..end: emergency stop & zero-velocity stand-still
-        if (t_sec >= 39.0) {
+        // 34..38s: single-direction in-place left yaw turn on open finish zone
+        // 38s..end: emergency stop & zero-velocity stand-still
+        if (t_sec >= 38.0) {
           cur_vx = 0.0; cur_vy = 0.0; cur_wz = 0.0;
-        } else if (t_sec >= 37.0) {
-          cur_vx = 0.0; cur_vy = -0.25; cur_wz = -0.50;
         } else if (t_sec >= 34.0) {
-          cur_vx = 0.20; cur_vy = 0.25; cur_wz = 0.50;
+          cur_vx = 0.0; cur_vy = 0.0; cur_wz = 0.80;
         }
       }
 
