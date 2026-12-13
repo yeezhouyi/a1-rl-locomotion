@@ -4,13 +4,32 @@
 
 基于 Unitree A1 仿真模型，研究 **单阶段非对称 Actor-Critic（DreamWaQ 盲走速度与隐式地形表征）、10 级地形课程 3-Seed 复现、C++17 ONNX 双频 Sim2Sim 复合跑道一镜到底部署**（V2 / V2.1），并完整保留早期 **CPU PPO/RMA 与 GPU Brax 基线**（V1）。所有数据均来自实测记录，保留对照实验、三种子方差与已知失败边界。
 
-**V2 / V2.1 入口：[v2.1 Release（ONNX + XML 1 分钟体验）](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.1) · [V2/V2.1 完整实测报告](docs/v2_results.md) · [V2 使用说明](tools/v2/README_V2.md) · [V2.1 42s 复合跑道一镜到底](docs/media/a1_v21_composite_oneshot.mp4) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
+**V2 / V2.1 入口：[▶ 在线演示页（含 42s 一镜到底视频）](https://yeezhouyi.github.io/a1-rl-locomotion/) · [v2.1 Release（ONNX + XML 1 分钟体验）](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v2.1) · [V2/V2.1 完整实测报告](docs/v2_results.md) · [V2.1 运行手册](tools/v2/README_V2.md) · [Colab 复现 Notebook](https://colab.research.google.com/github/yeezhouyi/a1-rl-locomotion/blob/main/notebooks/v2_colab_runner.ipynb)**
 
-**V1 入口：[▶ 在线演示](https://yeezhouyi.github.io/a1-rl-locomotion/) · [下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
+**V1 入口：[下载90秒视频](https://github.com/yeezhouyi/a1-rl-locomotion/releases/download/v1.0-demo/A1_terrain_demo.mp4) · [v1.0-demo 模型与证据](https://github.com/yeezhouyi/a1-rl-locomotion/releases/tag/v1.0-demo)**
 
 ## V2.1 升级：统一全地形单模型（自然四足步态 3-Seed 基准 + C++17 42 s 一镜到底）
 
 V2.1（`--v21-unified`，`147e5ac` / `1804fc9`，70M 步从零训练 × 3 独立种子 `SEED=0/1/2`）在不增加任何外部传感器的前提下，通过 **高站姿 `(0, 0.72, -1.44)` + 支撑足相对高度（`base_height=-7.0`）+ 从零分关节缩放 `(0.30, 0.70, 0.75)` + `H=10` 历史窗 + 训练期 DreamWaQ 接触/高程隐式解码头 + 8 路膝/小腿非足部触地与防过度蜷缩约束（`undesired_contact=-2.5`, `calf_fold=-5.0`）+ 四象限力矩-转速包络 + Warp `warn_overflow=0` 零阻塞加速（Colab L4 `65k sps` / RTX 4060 `58k sps`）**，在实现标准四足脚掌对角小跑步态的同时，彻底终结了 V2.0「坡面 vs 台阶」模型割裂与离散凸台欠速问题：
+
+```mermaid
+flowchart LR
+    subgraph TrainOnly["训练期特权监督（零部署开销）"]
+        PC["特权 Critic (108D)"]
+        DEC["DreamWaQ 解码头 (4足触地 BCE + 45D高程 MSE)"]
+    end
+
+    OBS["本体感知历史 (45D x 10 = 450D)"] --> ENC["DreamWaQ 编码器 (beta-VAE)"]
+    ENC -->|"v_hat (3D) + z (16D)"| ACT["Actor MLP (50 Hz ONNX, 839 KB)"]
+    OBS -->|"当前帧 o_t (45D)"| ACT
+    ENC -.->|"训练期辅助损失"| DEC
+    PC -.->|"非对称 PPO/GAE"| ACT
+
+    ACT -->|"q_target (12D)"| DELAY["15 ms 延迟环形队列"]
+    DELAY --> PD["500 Hz 显式 PD + 四象限力矩-转速包络"]
+    PD -->|"tau (12D)"| SIM["CPU MuJoCo (deploy_cpp, 零堆分配)"]
+    SIM -->|"IMU + 关节状态"| OBS
+```
 
 | 评测维度 | V2.0 基线边界 | V2.1 统一单模型实测（`147e5ac`，`3 seeds` `mean ± std`） |
 |---|---|---|
@@ -38,7 +57,7 @@ V2 在不改动 V1 基线（`src/rma_local/`、`tools/gpu_*.py`）的前提下�
 
 ![Phase 3 C++17 ONNX Sim2Sim 速度跟踪、抗推恢复与推理延迟（V2.1 147e5ac）](docs/media/fig3_sim2sim_vel_push_tracking.png)
 
-- **V2.1 单模型 42 秒复合跑道一镜到底（C++17 同源轨迹回放）**：[a1_v21_composite_oneshot.mp4](docs/media/a1_v21_composite_oneshot.mp4)
+- **V2.1 单模型 42 秒复合跑道一镜到底（C++17 同源轨迹回放）**：[在线播放](https://yeezhouyi.github.io/a1-rl-locomotion/) · [a1_v21_composite_oneshot.mp4](docs/media/a1_v21_composite_oneshot.mp4)
 - V2.0 历史对照录屏与遥测：[平地 15 s 录屏](docs/media/a1_v2_sim2sim_15s.mp4) · [sim2sim_telemetry.csv](docs/media/sim2sim_telemetry.csv) · [平地 15 s 双向侧推回放](docs/media/a1_v2_sim2sim_15s_replay.mp4) · [slope:5 13.3° 上下坡 7.01 m](docs/media/a1_v2_sim2sim_slope_l5.mp4) · [stair:5 8 cm 上下台阶 5.64 m](docs/media/a1_v2_upright_stair_l5.mp4)
 - 完整实验设计、3-Seed 统计窗口与失败边界见 [docs/v2_results.md](docs/v2_results.md)，训练/导出/C++ 编译命令见 [tools/v2/README_V2.md](tools/v2/README_V2.md)。
 
