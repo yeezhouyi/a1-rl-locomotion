@@ -272,12 +272,15 @@ int main(int argc, char** argv) {
     for (int j = 0; j < 12; ++j) {
       const float q = static_cast<float>(d->qpos[qpos_adr[j]]);
       const float dq = static_cast<float>(d->qvel[dof_adr[j]]);
-      float eff_lim = cfg.torque_limit;
+      float tau_hi = cfg.torque_limit;
+      float tau_lo = -cfg.torque_limit;
       if (cfg.torque_speed_limit && cfg.max_joint_vel > 0.0f) {
-        const float vel_ratio = Clamp(std::fabs(dq) / cfg.max_joint_vel, 0.0f, 1.0f);
-        eff_lim = cfg.torque_limit * (1.0f - vel_ratio);
+        const float pos_ratio = Clamp(std::max(dq, 0.0f) / cfg.max_joint_vel, 0.0f, 1.0f);
+        const float neg_ratio = Clamp(std::max(-dq, 0.0f) / cfg.max_joint_vel, 0.0f, 1.0f);
+        tau_hi = cfg.torque_limit * (1.0f - pos_ratio);
+        tau_lo = -cfg.torque_limit * (1.0f - neg_ratio);
       }
-      const float tau = Clamp(cfg.kp * (active_q_des[j] - q) - cfg.kd * dq, -eff_lim, eff_lim);
+      const float tau = Clamp(cfg.kp * (active_q_des[j] - q) - cfg.kd * dq, tau_lo, tau_hi);
       d->ctrl[act_idx[j]] = static_cast<double>(tau);
       const double p_j = static_cast<double>(tau) * static_cast<double>(dq);
       if (p_j > 0.0) step_pos_power_w += p_j;

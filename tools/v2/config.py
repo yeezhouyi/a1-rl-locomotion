@@ -127,6 +127,7 @@ class EnvConfig:
     sim_dt: float = 0.002
     ctrl_dt: float = 0.02
     solver_iterations: int = 12
+    ls_iterations: int = 20
     terrain: str = "flat"
     episode_length: int = 1000
     history_len: int = 6

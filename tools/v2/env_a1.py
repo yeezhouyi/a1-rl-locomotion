@@ -83,6 +83,7 @@ class A1V2Env:
             sim_dt=cfg.sim_dt,
             terrain=terrain,
             iterations=cfg.solver_iterations,
+            ls_iterations=cfg.ls_iterations,
             default_dof_pos=cfg.default_dof_pos,
             spawn_z=cfg.spawn_z,
         )
@@ -93,6 +94,10 @@ class A1V2Env:
         self.impl = cfg.impl
         if self.impl != "jax":
             self.mx = mjx.put_model(self.mj_model, impl=self.impl)
+            if hasattr(self.mx.opt, "_impl") and hasattr(self.mx.opt._impl, "warn_overflow"):
+                self.mx = self.mx.replace(
+                    opt=self.mx.opt.replace(_impl=self.mx.opt._impl.replace(warn_overflow=0))
+                )
             self._data_template = mjx.make_data(
                 self.mj_model,
                 impl=self.impl,
@@ -428,9 +433,9 @@ class A1V2Env:
             dq = d.qvel[6:18]
             raw_tau = (kp * (q_des - q) - kd * dq) * tau_scale
             if use_ts_limit:
-                vel_ratio = jp.clip(jp.abs(dq) / max_jvel, 0.0, 1.0)
-                eff_lim = tau_lim * (1.0 - vel_ratio)
-                tau = jp.clip(raw_tau, -eff_lim, eff_lim)
+                tau_hi = tau_lim * (1.0 - jp.clip(jp.maximum(dq, 0.0) / max_jvel, 0.0, 1.0))
+                tau_lo = -tau_lim * (1.0 - jp.clip(jp.maximum(-dq, 0.0) / max_jvel, 0.0, 1.0))
+                tau = jp.clip(raw_tau, tau_lo, tau_hi)
             else:
                 tau = jp.clip(raw_tau, -tau_lim, tau_lim)
             d = mjx.step(mx, d.replace(ctrl=tau))

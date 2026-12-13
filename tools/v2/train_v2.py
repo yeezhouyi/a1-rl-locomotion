@@ -544,6 +544,7 @@ def main():
     ap.add_argument("--episode-length", type=int, default=0)
     ap.add_argument("--history-len", type=int, default=None)
     ap.add_argument("--solver-iterations", type=int, default=12)
+    ap.add_argument("--ls-iterations", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--impl", default="warp", choices=["warp", "jax"])
     ap.add_argument("--terrain", default="flat", choices=["flat", "curriculum"])
@@ -569,6 +570,7 @@ def main():
         episode_length=ep_len,
         history_len=hist_len,
         solver_iterations=args.solver_iterations,
+        ls_iterations=args.ls_iterations,
         terrain=args.terrain,
         impl=args.impl,
     )

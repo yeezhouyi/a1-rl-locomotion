@@ -23,7 +23,7 @@ def build_a1_v2_xml(
     impratio: float = 1.0,
     terrain: str = "flat",
     iterations: int = 12,
-    ls_iterations: int = 10,
+    ls_iterations: int = 20,
     meshdir: str = "",
     default_dof_pos: Sequence[float] = DEFAULT_DOF_POS,
     spawn_z: float = 0.28,
